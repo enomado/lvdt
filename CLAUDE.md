@@ -1,39 +1,91 @@
-## Coding Style
+<!-- shared-repository-policy: 2026-08-31 -->
 
-### Error Handling
-- Use `unwrap()` instead of `?` or `match` where the value is guaranteed by an invariant.
-  - Validate invariants before values reach the function arguments.
-  - Keep `Result` for external boundaries and recoverable errors.
-  - If a critical invariant breaks, fail fast instead of hiding the bug.
+# Repository policy
 
-### Type Safety
-- Prefer newtypes over raw indices where practical.
-- Instead of passing unrelated `usize` values around, define dedicated index or id types:
-```rust
-struct SensorId(pub usize);
-struct SampleIdx(pub usize);
-```
-- Use newtypes to prevent mixing different domains at compile time.
-- Avoid `impl Deref` for newtypes; prefer explicit `.0` access.
+Это общий, переносимый между репозиториями набор правил. До начала работы полностью
+прочитать `CLAUDE.project.md` и `CLAUDE.local.md`, если они существуют.
+Проектные и локальные дополнения уточняют эту политику и имеют приоритет при
+конфликте.
 
-### Avoid Option As A Crutch
-- Do not use `Option` as a placeholder for "not sure yet"; it hides bugs.
-- Default values like `0` or an empty string are worse when they silently mask missing data.
-- Prefer `unwrap()` for contract-style programming when the value must exist.
-- Use `Option` only when absence is semantically meaningful and unavoidable.
+## Язык
 
-### Comments
-- Comment invariants, preconditions, non-obvious properties, and tricky algorithms generously.
-- If a function relies on a contract, document the contract near the code that depends on it.
-- For formulas, indexing tricks, timing assumptions, and hardware sequencing, explain why the code is shaped that way.
-- Multi-line comments are fine when they make the code easier to audit.
+- Общаться с пользователем и писать рабочие документы по-русски.
+- Комментарии в коде допустимы по-русски или по-английски — выбирать язык,
+  который делает контракт понятнее в конкретном модуле.
+- Публичный README и пользовательскую документацию писать на языке проекта.
 
-### Re-exports
-- Avoid broad re-exports with `pub use`.
-- Import types directly from their source modules so call sites show where things live.
-- Prefer explicit paths over hidden coupling between modules.
+## Порядок работы
 
-### Code Reuse
-- Do not duplicate an existing algorithm or hardware setup pattern.
-- Before writing a new helper, search the codebase for an existing function or module to extend.
-- Extend existing structures and functions instead of copying them with small variations.
+- Перед правками прочитать документацию, активный план и инструкции,
+  относящиеся к затрагиваемой директории.
+- Рабочее дерево может содержать параллельные изменения. Не откатывать, не
+  форматировать и не включать в коммит чужие файлы.
+- Не использовать `git checkout`, `git restore`, `git reset`, `git clean`
+  или `git stash` для уборки дерева.
+- Не переключать ветки и не создавать worktree без явного запроса.
+- Править файлы напрямую через предназначенный для этого инструмент; не
+  генерировать точечные правки одноразовыми скриптами.
+- Попутные проблемы, не входящие в задачу, записывать в подходящий plan,
+  issue или проектный документ с причиной и ссылкой на место в коде.
+- После законченного юнита работы коммитить только свои пути. Не использовать
+  `git add -A`, `git commit -a` и `git commit --amend`.
+
+## Rust: типы и контракты
+
+- Вводить newtype сразу для индексов, идентификаторов, физических величин и
+  других несовместимых доменов. Единица измерения является частью типа.
+- Не реализовывать `Deref` для newtype. Внутреннее значение раскрывать на
+  границах сериализации, аппаратуры и численного ядра.
+- Если значение обязано существовать по уже проверенному инварианту,
+  использовать `unwrap()` или `expect()` с понятным сообщением.
+- На внешних границах — I/O, сеть, БД, пользовательский ввод — возвращать
+  осмысленный `Result` и сохранять контекст ошибки.
+- Не использовать `Option`, нули и пустые строки как временные заглушки.
+  Отсутствие допустимо только как часть доменной модели.
+- Не скрывать происхождение типов через `pub use`: импортировать их из модуля,
+  где они определены.
+- Перед созданием нового алгоритма или структуры искать существующую реализацию
+  и расширять её вместо копирования вариации.
+- В `mod.rs` держать объявления модулей; предметный код размещать в именованных
+  файлах.
+- Комментариями объяснять инварианты, предусловия, формулы и причины
+  неочевидных решений, а не пересказывать синтаксис.
+
+## Rust: тулчейн и форматирование
+
+- Репозиторий использует nightly, выбранный корневым `rust-toolchain.toml`.
+  В обычных командах не писать `+nightly`: выбор делает файл тулчейна.
+- Единый стиль задаёт корневой `rustfmt.toml`.
+- Форматировать только изменённые Rust-файлы. В общем грязном дереве не запускать
+  форматирование всего workspace или пакета.
+- Не передавать `rustfmt` корни модулей (`lib.rs`, `main.rs`, `mod.rs`),
+  если это может затронуть нетронутые дочерние файлы.
+- После изменений запускать проверки затронутых пакетов. Полный workspace
+  проверять при изменении общих интерфейсов, тулчейна или по правилам проекта.
+
+## MCP и поиск кода
+
+- В репозитории с Rust для семантического поиска кода использовать
+  `rust-code-mcp` из корневого `.mcp.json`: определения, ссылки, зависимости
+  и похожий код проверять им до текстового поиска.
+- MCP работает с несколькими репозиториями через общий демон, поэтому во все
+  вызовы передавать абсолютный путь текущего проекта.
+- Проверять состояние только scoped-вызовом `health_check` с этим путём. Если
+  индекс ещё не создан или устарел, запустить инкрементальный `index_codebase`
+  и повторить запрос.
+- Если после scoped-проверки и восстановления MCP остаётся недоступен или
+  degraded, сразу сообщить об этом и только затем использовать `rg` как явный
+  fallback.
+- Для точного поиска по документации, строкам, конфигам и логам использовать
+  `rg`; поиск файлов начинать с `rg --files`.
+
+## Проверка результата
+
+- Проверка обязана называть охват: какие пакеты, цели и сценарии реально
+  выполнены. Нулевой результат без счётчика не является доказательством.
+- Предпочитать узкие воспроизводимые тесты, которые падают при удалении
+  проверяемого поведения.
+- Не объявлять задачу завершённой, пока остаётся безопасная конкретная проверка
+  или правка в заявленном скоупе.
+- Не коммитить секреты, локальные абсолютные пути, дампы, кеши модели и
+  генерируемые артефакты.
