@@ -1,0 +1,594 @@
+//! Coupled transient magnetics -> loaded terminal waveforms -> ADC -> actual
+//! Firmware::push (64 periods, live PGA) -> electrical reading -> OLED text.
+//! Ideal monitor/bias/gain fixtures are not a board profile or sensor fit.
+
+use std::process::Command;
+use std::sync::OnceLock;
+
+use lvdt::agc::GainControl;
+use lvdt::display::{
+    ScreenMode,
+    format_frame,
+};
+use lvdt::firmware::{
+    Firmware,
+    MidpointProfile,
+    ReadoutError,
+    ReadoutFrame,
+    ReadoutMode,
+};
+use lvdt::iq::{
+    demodulate_block,
+    pack_dual_adc,
+};
+use lvdt::lut::{
+    ADC_MID_SCALE,
+    LUT_LEN,
+};
+use lvdt::measurement::{
+    DiagnosticEvidence,
+    ElectricalReading,
+    ExcitationEvidence,
+    InputCalibration,
+    InputChannel,
+    InputFault,
+    MeasurementError,
+    MidpointInputs,
+    MidpointNormalization,
+    MidpointResponse,
+    PeakVolts,
+    PhaseCalibration,
+    Polarity,
+    Radians,
+    RmsVolts,
+    SensorIntegrity,
+    SignalLimits,
+    VoltsPerAdcCount,
+};
+use lvdt::pga::PgaGain;
+
+const UNKNOWN: DiagnosticEvidence = DiagnosticEvidence {
+    excitation: ExcitationEvidence::Unverified,
+    sensor:     SensorIntegrity::Unverified,
+};
+
+struct Case {
+    name:     String,
+    mode:     ReadoutMode,
+    swap:     bool,
+    phase:    f32,
+    fixed:    [f64; 2],
+    expected: [f64; 2],
+    peaks:    [f64; 2],
+    samples:  Vec<[f64; 2]>,
+}
+
+struct Study {
+    cases: Vec<Case>,
+    loss:  Vec<[f64; 2]>,
+}
+
+fn study() -> &'static Study {
+    static STUDY: OnceLock<Study> = OnceLock::new();
+    STUDY.get_or_init(|| {
+        let output = Command::new("python3")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/scripts/physical_firmware_study.py"
+            ))
+            .output()
+            .expect("Python 3 coupled transient model");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut result = Study {
+            cases: Vec::new(),
+            loss:  Vec::new(),
+        };
+        let mut loss = false;
+        for line in String::from_utf8(output.stdout).unwrap().lines() {
+            let f: Vec<_> = line.split(',').collect();
+            let number = |k: usize| f[k].parse::<f64>().unwrap();
+            match f[0] {
+                "case" => {
+                    result.cases.push(Case {
+                        name:     f[1].into(),
+                        mode:     if f[2] == "separate" {
+                            ReadoutMode::Separate
+                        } else {
+                            ReadoutMode::Midpoint
+                        },
+                        swap:     f[3] == "1",
+                        phase:    number(4) as f32,
+                        fixed:    [number(5), number(6)],
+                        expected: [number(7), number(8)],
+                        peaks:    [number(9), number(10)],
+                        samples:  Vec::new(),
+                    })
+                }
+                "loss" => loss = true,
+                "sample" if loss => result.loss.push([number(1), number(2)]),
+                "sample" => {
+                    result
+                        .cases
+                        .last_mut()
+                        .unwrap()
+                        .samples
+                        .push([number(1), number(2)])
+                }
+                _ => panic!("unknown fixture record"),
+            }
+        }
+        assert_eq!(result.cases.len(), 29);
+        assert_eq!(result.loss.len(), 66 * LUT_LEN);
+        for case in &result.cases {
+            assert_eq!(case.samples.len(), LUT_LEN);
+        }
+        result
+    })
+}
+
+fn case(name: &str) -> &'static Case {
+    study().cases.iter().find(|c| c.name == name).unwrap()
+}
+
+struct Pga(PgaGain, PgaGain);
+
+impl GainControl for Pga {
+    fn gain_a(&self) -> PgaGain {
+        self.0
+    }
+    fn gain_b(&self) -> PgaGain {
+        self.1
+    }
+    fn set_gain_a(&mut self, gain: PgaGain) {
+        self.0 = gain;
+    }
+    fn set_gain_b(&mut self, gain: PgaGain) {
+        self.1 = gain;
+    }
+}
+
+fn firmware(case: &Case, residual: f32, normalization: MidpointNormalization) -> Firmware {
+    firmware_with_blocks(case, residual, normalization, 64)
+}
+
+fn firmware_with_blocks(
+    case: &Case,
+    residual: f32,
+    normalization: MidpointNormalization,
+    blocks: u32,
+) -> Firmware {
+    let channel = |k| if k == 0 { InputChannel::A } else { InputChannel::B };
+    let input = |k: usize| {
+        InputCalibration::new(
+            channel(k),
+            VoltsPerAdcCount((3.3 / 4096. / case.fixed[k]) as f32),
+            Polarity::Normal,
+        )
+        .unwrap()
+    };
+    let (s, r) = if case.swap { (1, 0) } else { (0, 1) };
+    let inputs = MidpointInputs::new(
+        input(s),
+        input(r),
+        RmsVolts(residual),
+        SignalLimits::new(PeakVolts(0.0001), RmsVolts(residual)).unwrap(),
+    )
+    .unwrap();
+    let mut profile = MidpointProfile::new(inputs, normalization, Polarity::Normal);
+    // Explicit ideal gain/phase law: instantaneous PGA multiplication; every
+    // acquired pair is calibrated. The production None profile stays untouched.
+    for a in PgaGain::ALL {
+        for b in PgaGain::ALL {
+            profile.set_phase(a, b, PhaseCalibration::new(Radians(case.phase)).unwrap());
+        }
+    }
+    let mut firmware = Firmware::new(blocks, Some(profile));
+    firmware.select_mode(case.mode);
+    firmware
+}
+
+// Input-plane volts: apply declared fixed gain and CURRENT PGA before rounding.
+// Noise/DC are added before these gains too. No sine replaces model harmonics.
+fn adc(
+    pga: &Pga,
+    fixed: [f64; 2],
+    values: &[[f64; 2]],
+    sequence: u32,
+    noise: f64,
+    dc: f64,
+) -> lvdt::iq::DemodulatedSample {
+    let mut packed = [0; LUT_LEN];
+    for (k, pair) in packed.iter_mut().enumerate() {
+        let code = |channel: usize, gain: PgaGain| {
+            // Deterministic uniform pseudonoise, different at every block/sample.
+            let mut bits =
+                (sequence as u64 * 256 + k as u64 * 2 + channel as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+            bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+            let random = ((bits ^ (bits >> 27)) >> 11) as f64 / (1u64 << 53) as f64 * 2. - 1.;
+            let v = (values[k][channel] + random * noise + if channel == 0 { dc } else { 0. })
+                * fixed[channel]
+                * gain.as_num() as f64;
+            (ADC_MID_SCALE + (v * 4096. / 3.3).round() as i32).clamp(0, 4095) as u16
+        };
+        *pair = pack_dual_adc(code(0, pga.0), code(1, pga.1));
+    }
+    demodulate_block(&packed, sequence)
+}
+
+fn reading(frame: &ReadoutFrame) -> [f64; 2] {
+    let measurement = frame.reading.unwrap();
+    assert!(!measurement.is_verified());
+    match measurement.electrical {
+        ElectricalReading::Separate(v) => [v.difference_over_sum.0 as f64, 0.],
+        ElectricalReading::Midpoint(v) => {
+            match v.response {
+                MidpointResponse::ReferencePeakRatio(v) => [v.in_phase.0 as f64, v.quadrature.0 as f64],
+                MidpointResponse::InputPeakVolts(v) => [v.in_phase.0 as f64, v.quadrature.0 as f64],
+            }
+        }
+    }
+}
+
+struct Run {
+    frames:  Vec<ReadoutFrame>,
+    changes: usize,
+    gains:   (PgaGain, PgaGain),
+}
+
+fn run(case: &Case, start: PgaGain, noise: f64, dc: f64, normalization: MidpointNormalization) -> Run {
+    let residual = if case.name.contains("nonlinear") {
+        0.5
+    } else {
+        0.04
+    };
+    let mut firmware = firmware(case, residual, normalization);
+    let mut pga = Pga(start, start);
+    let mut frames = Vec::new();
+    let mut changes = 0;
+    let mut last_change = 0;
+    let mut previous_frame = None;
+    // 5 steps at most, each <=2 windows plus two discarded periods. 1024
+    // periods is a bounded convergence check, not an unbounded settling loop.
+    for sequence in 0..1024 {
+        let old = (pga.0, pga.1);
+        if let Some(frame) = firmware.push(
+            adc(&pga, case.fixed, &case.samples, sequence, noise, dc),
+            &mut pga,
+            UNKNOWN,
+        ) {
+            assert_eq!((frame.window.gain_a, frame.window.gain_b), old);
+            if let Some(previous) = previous_frame {
+                assert!(sequence - previous == 64 || sequence - previous == 66);
+            } else {
+                assert_eq!(sequence, 65);
+            }
+            previous_frame = Some(sequence);
+            frames.push(frame);
+        }
+        if old != (pga.0, pga.1) {
+            changes += 1;
+            last_change = sequence;
+        }
+    }
+    assert!(last_change < 850, "AGC did not settle for {}", case.name);
+    assert!(changes <= 5, "AGC oscillates for {}", case.name);
+    assert!(frames.len() >= 15);
+    Run {
+        frames,
+        changes,
+        gains: (pga.0, pga.1),
+    }
+}
+
+#[test]
+fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergence() {
+    let mut maximum_error: f64 = 0.;
+    for case in &study().cases {
+        let result = run(
+            case,
+            PgaGain::X2,
+            0.,
+            0.,
+            MidpointNormalization::ReferencePeakRatio,
+        );
+        let frame = result.frames.last().unwrap();
+        assert!(frame.reading.is_ok(), "{}: {:?}", case.name, frame.reading);
+        let actual = reading(frame);
+        for k in 0..2 {
+            let error = (actual[k] - case.expected[k]).abs();
+            maximum_error = maximum_error.max(error);
+            assert!(
+                error < 0.00035,
+                "{} axis {k}: {actual:?} != {:?}, error {error}",
+                case.name,
+                case.expected
+            );
+        }
+        let measurement = frame.reading.unwrap();
+        let (a, b) = match measurement.electrical {
+            ElectricalReading::Separate(v) => {
+                // Firmware's common nominal scale is intentional; cancel the
+                // test's common divider when comparing terminal peak volts.
+                (
+                    v.first_peak.0 as f64 / case.fixed[0],
+                    v.second_peak.0 as f64 / case.fixed[1],
+                )
+            }
+            ElectricalReading::Midpoint(v) => {
+                (
+                    actual[0].hypot(actual[1]) * v.reference_peak.0 as f64,
+                    v.reference_peak.0 as f64,
+                )
+            }
+        };
+        // Deterministic quantization bound: projecting errors <=LSB/2 onto
+        // two orthogonal harmonics gives a vector norm <=LSB/sqrt(2).
+        // The rounded LUT adds a bound proportional to the whole waveform,
+        // which matters for a weak fundamental with large saturated peaks.
+        // No random cancellation of quantization error is assumed.
+        let peak_bound = |channel: usize| {
+            let gain = if channel == 0 {
+                frame.window.gain_a
+            } else {
+                frame.window.gain_b
+            };
+            let lsb = 3.3 / 4096. / case.fixed[channel] / gain.as_num() as f64;
+            let peak = case.samples.iter().map(|v| v[channel].abs()).fold(0., f64::max);
+            lsb / std::f64::consts::SQRT_2 + peak * 0.001
+        };
+        let (s, r) = if case.swap && case.mode == ReadoutMode::Midpoint {
+            (1, 0)
+        } else {
+            (0, 1)
+        };
+        assert!(
+            (a - case.peaks[0]).abs() < peak_bound(s),
+            "{} peak a {a} expected {} bound {}",
+            case.name,
+            case.peaks[0],
+            peak_bound(s)
+        );
+        assert!(
+            (b - case.peaks[1]).abs() < peak_bound(r),
+            "{} peak b {b} expected {} bound {}",
+            case.name,
+            case.peaks[1],
+            peak_bound(r)
+        );
+        let (top, bottom) = format_frame(frame, ScreenMode::Position);
+        if case.mode == ReadoutMode::Midpoint {
+            assert!(top.starts_with("MI?"));
+            assert!(bottom.starts_with("MQ?"));
+            assert!(top.ends_with('r') && bottom.ends_with('r'));
+            if case.name == "midpoint_0" || case.name == "midpoint_open" {
+                assert_eq!(top.as_str(), "MI?+0.00e0r");
+                assert_eq!(result.gains.0, PgaGain::X64);
+                assert!(result.gains.1.as_num() < PgaGain::X64.as_num());
+            }
+        }
+    }
+    eprintln!("29 coupled-waveform scenarios: max firmware/oracle ratio error {maximum_error:.8e}");
+    // Physical symmetry/sign invariants are independent of any demodulator.
+    assert!(case("midpoint_-10").expected[0] < 0.);
+    assert!(case("midpoint_10").expected[0] > 0.);
+    assert!(case("midpoint_reverse").expected[0] < 0.);
+    assert!(case("midpoint_agree").expected[0].abs() > 1.);
+    assert!((case("midpoint_swap").expected[0] - case("midpoint_10").expected[0]).abs() < 1e-12);
+    assert!((case("separate_swap").expected[0] + case("separate_10").expected[0]).abs() < 1e-12);
+    for mode in ["midpoint", "separate"] {
+        let base = case(&format!("{mode}_10")).expected[0];
+        assert!((case(&format!("{mode}_drift")).expected[0] - base).abs() < 0.00001);
+        assert!((case(&format!("{mode}_load")).expected[0] - base).abs() > 0.001);
+    }
+}
+
+#[test]
+fn model_noise_offset_averaging_and_peak_voltage_normalization() {
+    let case = case("midpoint_10");
+    let result = run(
+        case,
+        PgaGain::X2,
+        0.0005,
+        0.0002,
+        MidpointNormalization::ReferencePeakRatio,
+    );
+    let value = reading(result.frames.last().unwrap());
+    assert!((value[0] - case.expected[0]).abs() < 0.0002);
+    assert!(value[1].abs() < 0.0002);
+    let peak = run(case, PgaGain::X2, 0., 0., MidpointNormalization::InputPeakVolts);
+    assert!((reading(peak.frames.last().unwrap())[0] - case.peaks[0]).abs() < 0.00001);
+    let centre = run(
+        self::case("midpoint_0"),
+        PgaGain::X2,
+        0.0005,
+        0.0002,
+        MidpointNormalization::ReferencePeakRatio,
+    );
+    assert!(reading(centre.frames.last().unwrap())[0].abs() < 0.0002);
+    // Strong offset is an absolute residual error even with a small/zero IQ.
+    let offset = run(
+        self::case("midpoint_0"),
+        PgaGain::X2,
+        0.,
+        0.05,
+        MidpointNormalization::ReferencePeakRatio,
+    );
+    let frame = offset.frames.last().unwrap();
+    assert_eq!(
+        frame.reading,
+        Err(ReadoutError::Measurement(MeasurementError::Input {
+            channel: InputChannel::A,
+            fault:   InputFault::ExcessResidual,
+        }))
+    );
+    assert_eq!(format_frame(frame, ScreenMode::Position).1.as_str(), "A RESIDUAL");
+}
+
+#[test]
+fn physical_noisy_window_reduces_error_against_single_period_measurements() {
+    let case = case("midpoint_10");
+    let mut averaged = firmware(case, 0.04, MidpointNormalization::ReferencePeakRatio);
+    // Same configured Readout and ADC samples; only accumulation length differs.
+    let mut single = firmware_with_blocks(case, 0.04, MidpointNormalization::ReferencePeakRatio, 1);
+    let mut long_pga = Pga(PgaGain::X8, PgaGain::X4);
+    let mut short_pga = Pga(PgaGain::X8, PgaGain::X4);
+    let mut squared_error = 0.;
+    let mut count = 0;
+    let mut average = None;
+    for sequence in 0..66 {
+        let sample = adc(&long_pga, case.fixed, &case.samples, sequence, 0.0005, 0.0002);
+        average = averaged.push(sample, &mut long_pga, UNKNOWN);
+        if let Some(frame) = single.push(sample, &mut short_pga, UNKNOWN) {
+            let v = reading(&frame);
+            squared_error += (v[0] - case.expected[0]).powi(2) + v[1].powi(2);
+            count += 1;
+        }
+        assert_eq!((long_pga.0, long_pga.1), (PgaGain::X8, PgaGain::X4));
+        assert_eq!((short_pga.0, short_pga.1), (PgaGain::X8, PgaGain::X4));
+    }
+    assert_eq!(count, 64);
+    let v = reading(&average.unwrap());
+    let error = (v[0] - case.expected[0]).hypot(v[1]);
+    let single_rms = (squared_error / count as f64).sqrt();
+    assert!(
+        error < single_rms / 4.,
+        "64-period error {error}, single-period RMS {single_rms}"
+    );
+    eprintln!("noise: single-period RMS ratio error {single_rms:.8e}, 64-period error {error:.8e}");
+}
+
+#[test]
+fn independently_confirmed_physical_centre_is_valid_but_open_lead_stays_unverified() {
+    let centre = case("midpoint_0");
+    let open = case("midpoint_open");
+    assert_eq!(centre.samples, open.samples);
+    let mut firmware = firmware(centre, 0.04, MidpointNormalization::ReferencePeakRatio);
+    let mut pga = Pga(PgaGain::X64, PgaGain::X4);
+    let mut frame = None;
+    for sequence in 0..66 {
+        frame = firmware.push(
+            adc(&pga, centre.fixed, &centre.samples, sequence, 0., 0.),
+            &mut pga,
+            DiagnosticEvidence {
+                sensor: SensorIntegrity::Confirmed,
+                ..UNKNOWN
+            },
+        );
+    }
+    let frame = frame.unwrap();
+    assert!(frame.reading.unwrap().is_verified());
+    let (i, q) = format_frame(&frame, ScreenMode::Position);
+    assert_eq!(i.as_str(), "MI.+0.00e0r");
+    assert_eq!(q.as_str(), "MQ.+0.00e0r");
+}
+
+#[test]
+fn clipping_from_loaded_model_is_rejected_then_agc_recovers_with_new_adc_gains() {
+    for name in ["midpoint_10", "separate_10"] {
+        let case = case(name);
+        let result = run(
+            case,
+            PgaGain::X64,
+            0.,
+            0.,
+            MidpointNormalization::ReferencePeakRatio,
+        );
+        assert!(result.changes >= 3);
+        let first = &result.frames[0];
+        assert!(matches!(
+            first.reading,
+            Err(ReadoutError::Measurement(MeasurementError::Input {
+                fault: InputFault::Clipping,
+                ..
+            }))
+        ));
+        let last = result.frames.last().unwrap();
+        assert_eq!(last.window.sample.stats_a.sat_count, 0);
+        assert_eq!(last.window.sample.stats_b.sat_count, 0);
+        assert!((reading(last)[0] - case.expected[0]).abs() < 0.00035);
+    }
+}
+
+#[test]
+fn physical_source_loss_and_open_signal_lead_do_not_become_verified_nulls() {
+    let case = case("midpoint_nonlinear_512");
+    let mut firmware = firmware(case, 0.04, MidpointNormalization::ReferencePeakRatio);
+    let mut pga = Pga(PgaGain::X2, PgaGain::X2);
+    // First acquire a normal physical window. Continue the magnetic model from
+    // exactly its final settled state through all 66 source-off periods.
+    for sequence in 0..66 {
+        firmware.push(
+            adc(&pga, case.fixed, &case.samples, sequence, 0., 0.),
+            &mut pga,
+            UNKNOWN,
+        );
+    }
+    let mut frames = Vec::new();
+    for (k, values) in study().loss.chunks_exact(LUT_LEN).enumerate() {
+        if let Some(frame) = firmware.push(
+            adc(&pga, case.fixed, values, 66 + k as u32, 0., 0.),
+            &mut pga,
+            UNKNOWN,
+        ) {
+            frames.push(frame);
+        }
+    }
+    assert_eq!(frames.len(), 1);
+    let frame = frames.last().unwrap();
+    assert_eq!(
+        frame.reading,
+        Err(ReadoutError::Measurement(MeasurementError::Input {
+            channel: InputChannel::B,
+            fault:   InputFault::LowFundamental,
+        }))
+    );
+    assert_eq!(format_frame(frame, ScreenMode::Position).1.as_str(), "B LOW");
+    // The same physical absent monitor with independent evidence can name the
+    // cause. An open amplifier lead with a working source remains unknowable
+    // from its biased-zero ADC alone until independent continuity says Fault.
+    for (name, evidence, error, text) in [
+        (
+            "midpoint_nonlinear_512",
+            DiagnosticEvidence {
+                excitation: ExcitationEvidence::Absent,
+                ..UNKNOWN
+            },
+            MeasurementError::NoExcitation,
+            "NO EXCIT",
+        ),
+        (
+            "midpoint_open",
+            DiagnosticEvidence {
+                sensor: SensorIntegrity::Fault,
+                ..UNKNOWN
+            },
+            MeasurementError::SensorFault,
+            "SENSOR FAULT",
+        ),
+    ] {
+        let case = self::case(name);
+        let mut firmware = self::firmware(case, 0.04, MidpointNormalization::ReferencePeakRatio);
+        let mut pga = Pga(PgaGain::X2, PgaGain::X2);
+        let mut frame = None;
+        let values = if evidence.excitation == ExcitationEvidence::Absent {
+            &study().loss[study().loss.len() - LUT_LEN..]
+        } else {
+            &case.samples
+        };
+        for sequence in 0..66 {
+            frame = firmware.push(
+                adc(&pga, case.fixed, values, sequence, 0., 0.),
+                &mut pga,
+                evidence,
+            );
+        }
+        let frame = frame.unwrap();
+        assert_eq!(frame.reading, Err(ReadoutError::Measurement(error)));
+        assert_eq!(format_frame(&frame, ScreenMode::Position).1.as_str(), text);
+    }
+}

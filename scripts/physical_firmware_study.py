@@ -1,0 +1,167 @@
+#!/usr/bin/env python3
+"""Instantaneous coupled-model fixtures for tests/physical_firmware.rs.
+
+No board parameters: the ideal monitor observes the Thevenin source voltage,
+not a DAC command. Fixed gains/dividers are declared in each case. A settled
+period may be replayed because its complete magnetic state is periodic; loss
+of drive is instead integrated continuously from that state.
+"""
+
+import cmath
+import csv
+from dataclasses import dataclass, replace
+from functools import lru_cache
+import math
+import sys
+
+from ferromagnetic_model import Material, from_circuit
+from ferromagnetic_study import periodic_response
+from midpoint_study import Circuit
+
+
+ADC_SAMPLES = 128
+# Same integer timer divider as firmware, not nominal 2500 Hz.
+FREQUENCY_HZ = 170_000_000 / 531 / ADC_SAMPLES
+
+
+@dataclass(frozen=True)
+class Case:
+    name: str
+    topology: str = "midpoint"
+    x_um: float = 10
+    drive_rms: float = .1
+    polarity: int = -1
+    load_ohm: float = 1000
+    shift: int = 0
+    reverse: bool = False
+    swap: bool = False
+    nonlinear: bool = False
+    steps: int = 512
+    open_lead: bool = False
+
+    @property
+    def fixed_gains(self):
+        if self.nonlinear:
+            return (.0625, .0625) if self.topology == "separate" else (.125, .0625)
+        if self.drive_rms == .001:
+            return (64., 64.)
+        if self.topology == "separate":
+            return (1., 1.)
+        if self.polarity == 1:
+            return (.5, 1.)
+        return (1., 8.) if self.swap else (8., 1.)
+
+
+def solve(case):
+    # Time origin, ADC roles and labels do not change the magnetic problem.
+    return _solve(replace(case, name="", shift=0, swap=False))
+
+
+@lru_cache(maxsize=None)
+def _solve(case):
+    circuit = replace(Circuit(), amplifier_input_ohm=case.load_ohm,
+                      separate_input_ohm=case.load_ohm)
+    material = Material(saturation_polarization_t=.035 if case.nonlinear else .35,
+                        pinning_a_m=20 if case.nonlinear else 0,
+                        viscosity_a_s_per_m_t=.02 if case.nonlinear else 0)
+    model = from_circuit(circuit, case.x_um*1e-6, case.polarity, material)
+    if case.reverse:
+        # Reverse both secondaries, including all their mutual terms. Merely
+        # negating an ADC phasor would not check this circuit transformation.
+        model = replace(model, paths=tuple(replace(p, turns=(p.turns[0],
+                        -p.turns[1], -p.turns[2])) for p in model.paths))
+    if case.open_lead:
+        # Break in the amplifier signal lead: the secondary loop still exists,
+        # but its external load is open. The ADC side is held at its bias.
+        # This is NOT an internal winding break or a floating-input model.
+        model = replace(model, midpoint_load_ohm=None)
+    period = periodic_response(model, case.topology, FREQUENCY_HZ, case.drive_rms,
+                               case.steps)
+    return model, period
+
+
+def sampled(case):
+    _, period = solve(case)
+    assert case.steps % ADC_SAMPLES == 0
+    stride = case.steps // ADC_SAMPLES
+    values = []
+    for k in range(ADC_SAMPLES):
+        # Endpoint integrator -> samples at k*T/128. Integer rotation applies
+        # to the WHOLE waveform, including harmonics, not just its phasor.
+        step = period.samples[((k+case.shift)*stride-1) % case.steps]
+        a = 0. if case.open_lead else step.secondary_v[0]
+        b = step.secondary_v[1] if case.topology == "separate" else step.drive_v
+        values.append((b, a) if case.swap else (a, b))
+    return values
+
+
+def fundamental(values):
+    """Independent floating sine/cosine projection, peak I+jQ firmware basis.
+
+    Does not use Period.phasor, the integer LUT, ADC codes or Readout.
+    """
+    values = tuple(values)
+    n = len(values)
+    return 2/n*sum(v*complex(math.sin(math.tau*k/n), math.cos(math.tau*k/n))
+                   for k, v in enumerate(values))
+
+
+def oracle(case, values, phase):
+    a, b = (fundamental(v[k] for v in values) for k in range(2))
+    if case.topology == "separate":
+        return complex((abs(b)-abs(a))/(abs(b)+abs(a)), 0), abs(a), abs(b)
+    signal, ref = (b, a) if case.swap else (a, b)
+    return signal/ref*cmath.exp(-1j*phase), abs(signal), abs(ref)
+
+
+def cases():
+    for topology in ("separate", "midpoint"):
+        for x in (-30, -10, 0, 10, 30):
+            yield Case(f"{topology}_{x}", topology, x)
+        yield Case(f"{topology}_drift", topology, drive_rms=.2, shift=37)
+        yield Case(f"{topology}_load", topology, load_ohm=20)
+        yield Case(f"{topology}_agree", topology, polarity=1, x_um=0)
+        yield Case(f"{topology}_reverse", topology, reverse=True)
+        yield Case(f"{topology}_swap", topology, swap=True)
+        yield Case(f"{topology}_linear", topology, drive_rms=.001)
+        for steps in (256, 512, 1024):
+            yield Case(f"{topology}_nonlinear_{steps}", topology, drive_rms=5,
+                       nonlinear=True, steps=steps)
+    yield Case("midpoint_open", open_lead=True)
+
+
+def emit(writer):
+    for case in cases():
+        # One off-null phase for the declared topology/material/amplitude;
+        # reuse it through position, drive drift, loading, swaps and reversal.
+        # No phase is learnt from a zero or from the current measurement.
+        calibration = Case("calibration", drive_rms=5 if case.nonlinear else (
+            .001 if case.drive_rms == .001 else .1), nonlinear=case.nonlinear,
+            steps=case.steps)
+        cal = sampled(calibration)
+        phase = cmath.phase(fundamental([v[0] for v in cal]) /
+                            fundamental([v[1] for v in cal]))
+        values = sampled(case)
+        expected, peak_a, peak_b = oracle(case, values, phase)
+        writer.writerow(("case", case.name, case.topology, int(case.swap), phase,
+                         *case.fixed_gains, expected.real, expected.imag, peak_a, peak_b))
+        writer.writerows(("sample", a, b) for a, b in values)
+    # Source loss, integrated without resetting currents, flux or pinning.
+    case = Case("loss", drive_rms=5, nonlinear=True)
+    model, period = solve(case)
+    state = period.samples[-1].state
+    writer.writerow(("loss",))
+    for _ in range(66*ADC_SAMPLES):
+        # Four physical substeps per ADC sample; keep even the decay transient.
+        for _ in range(4):
+            step = model.step(state, 1/FREQUENCY_HZ/ADC_SAMPLES/4, 0., "midpoint")
+            state = step.state
+        writer.writerow(("sample", step.secondary_v[0], step.drive_v))
+
+
+def main():
+    emit(csv.writer(sys.stdout))
+
+
+if __name__ == "__main__":
+    main()

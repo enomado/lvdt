@@ -642,6 +642,7 @@ mod tests {
             abs_sum:   0,
             sq_sum:    1_000_000,
             sat_count: 0,
+            peak_abs:  0,
         };
         let iq = Iq { i: 100, q: 0 };
         let s = format_raw_line('A', iq, stats);

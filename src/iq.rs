@@ -34,6 +34,9 @@ pub struct ChannelStats {
     /// Сколько raw‑отсчётов в блоке коснулись рельс ADC. Любой ненулевой —
     /// клиппинг где‑то в тракте до ADC.
     pub sat_count: u16,
+    /// Maximum |ADCcentered| over the WHOLE acquired window, not an average.
+    /// Narrow magnetic/analog peaks can clip despite a weak fundamental/RMS.
+    pub peak_abs:  u16,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -153,33 +156,37 @@ impl Iq {
 /// `DemodulatedSample` (в той же шкале, что и одиночный блок) и сбрасывается.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Accumulator {
-    a_i:   i64,
-    a_q:   i64,
-    b_i:   i64,
-    b_q:   i64,
-    a_abs: i64,
-    a_sq:  i64,
-    b_abs: i64,
-    b_sq:  i64,
-    a_sat: u32,
-    b_sat: u32,
-    count: u32,
+    a_i:    i64,
+    a_q:    i64,
+    b_i:    i64,
+    b_q:    i64,
+    a_abs:  i64,
+    a_sq:   i64,
+    b_abs:  i64,
+    b_sq:   i64,
+    a_sat:  u32,
+    b_sat:  u32,
+    a_peak: u16,
+    b_peak: u16,
+    count:  u32,
 }
 
 impl Accumulator {
     pub const fn new() -> Self {
         Self {
-            a_i:   0,
-            a_q:   0,
-            b_i:   0,
-            b_q:   0,
-            a_abs: 0,
-            a_sq:  0,
-            b_abs: 0,
-            b_sq:  0,
-            a_sat: 0,
-            b_sat: 0,
-            count: 0,
+            a_i:    0,
+            a_q:    0,
+            b_i:    0,
+            b_q:    0,
+            a_abs:  0,
+            a_sq:   0,
+            b_abs:  0,
+            b_sq:   0,
+            a_sat:  0,
+            b_sat:  0,
+            a_peak: 0,
+            b_peak: 0,
+            count:  0,
         }
     }
 
@@ -196,6 +203,8 @@ impl Accumulator {
         // на N. Любой одиночный block с клиппингом флагнет всё окно.
         self.a_sat = self.a_sat.saturating_add(sample.stats_a.sat_count as u32);
         self.b_sat = self.b_sat.saturating_add(sample.stats_b.sat_count as u32);
+        self.a_peak = self.a_peak.max(sample.stats_a.peak_abs);
+        self.b_peak = self.b_peak.max(sample.stats_b.peak_abs);
         self.count = self.count.wrapping_add(1);
     }
 
@@ -218,11 +227,13 @@ impl Accumulator {
                 abs_sum:   (self.a_abs / n) as i32,
                 sq_sum:    (self.a_sq / n) as i32,
                 sat_count: self.a_sat.min(u16::MAX as u32) as u16,
+                peak_abs:  self.a_peak,
             },
             stats_b: ChannelStats {
                 abs_sum:   (self.b_abs / n) as i32,
                 sq_sum:    (self.b_sq / n) as i32,
                 sat_count: self.b_sat.min(u16::MAX as u32) as u16,
+                peak_abs:  self.b_peak,
             },
             sequence,
         };
@@ -259,6 +270,8 @@ pub fn demodulate_block(samples: &[u32; LUT_LEN], sequence: u32) -> DemodulatedS
         out.stats_a.sq_sum += a * a;
         out.stats_b.abs_sum += b.unsigned_abs() as i32;
         out.stats_b.sq_sum += b * b;
+        out.stats_a.peak_abs = out.stats_a.peak_abs.max(a.unsigned_abs() as u16);
+        out.stats_b.peak_abs = out.stats_b.peak_abs.max(b.unsigned_abs() as u16);
         if touches_rail(raw_a) {
             out.stats_a.sat_count += 1;
         }

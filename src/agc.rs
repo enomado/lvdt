@@ -21,6 +21,7 @@ use crate::iq::{
     REFERENCE_MAGNITUDE_I64,
     channel_quality,
 };
+use crate::lut::IQ_AMPLITUDE;
 use crate::pga::PgaGain;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -59,12 +60,18 @@ pub fn decide(iq: Iq, stats: ChannelStats) -> AgcAction {
     let energy = stats.sq_sum as i64;
     if mag_sq.saturating_mul(HIGH_DEN) > ref_sq.saturating_mul(HIGH_NUM)
         || energy * HIGH_DEN > REFERENCE_MAGNITUDE_I64 * HIGH_NUM
+        || stats.peak_abs as i32 * 4 > IQ_AMPLITUDE as i32 * 3
     {
         return AgcAction::StepDown;
     }
     if energy >= 0
         && mag_sq.saturating_mul(LOW_DEN) < ref_sq.saturating_mul(LOW_NUM)
         && energy * LOW_DEN < REFERENCE_MAGNITUDE_I64 * LOW_NUM
+        // A step doubles every instantaneous sample. Require the predicted
+        // peak to stay below the same 75% upper threshold; otherwise a narrow
+        // pulse would alternate StepUp/clipping/StepDown forever. Keep the
+        // window maximum so a single large period is not averaged away.
+        && stats.peak_abs as i32 * 8 <= IQ_AMPLITUDE as i32 * 3
     {
         return AgcAction::StepUp;
     }
@@ -307,6 +314,32 @@ mod tests {
         let demod = demodulate_block(&block, 0);
         assert!(demod.stats_a.sat_count == 0, "shouldn't clip at 80%");
         assert_eq!(decide(demod.a, demod.stats_a), AgcAction::StepDown);
+    }
+
+    #[test]
+    fn rare_peak_keeps_headroom_across_a_whole_averaged_window() {
+        use crate::iq::Accumulator;
+
+        let silence = [pack_dual_adc(2048, 2048); LUT_LEN];
+        let mut pulse = silence;
+        // No rail touch, almost no IQ/average energy: doubling this one
+        // sample would exceed the 75% upper range. It must survive averaging.
+        pulse[0] = pack_dual_adc(3048, 448);
+        let mut accumulator = Accumulator::new();
+        accumulator.push(&demodulate_block(&pulse, 0));
+        for sequence in 1..64 {
+            accumulator.push(&demodulate_block(&silence, sequence));
+        }
+        let window = accumulator.drain_average(63);
+        assert_eq!(window.stats_a.peak_abs, 1000);
+        assert_eq!(window.stats_b.peak_abs, 1600);
+        assert_eq!(decide(window.a, window.stats_a), AgcAction::Hold);
+        assert_eq!(decide(window.b, window.stats_b), AgcAction::StepDown);
+        accumulator.push(&demodulate_block(&silence, 64));
+        let fresh = accumulator.drain_average(64);
+        assert_eq!(fresh.stats_a.peak_abs, 0);
+        assert_eq!(fresh.stats_b.peak_abs, 0);
+        assert_eq!(decide(fresh.a, fresh.stats_a), AgcAction::StepUp);
     }
 
     #[test]
