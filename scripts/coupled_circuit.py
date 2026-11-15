@@ -141,6 +141,24 @@ def solve_dense(matrix, rhs):
     return answer
 
 
+def termination_rows(separate_loads_ohm, midpoint_load_ohm, topology):
+    """External equations for Ip,I1,I2,V1,V2, shared by AC and transient solves."""
+    rows = []
+    if topology == "separate":
+        for k, load in enumerate(separate_loads_ohm):
+            row = [0] * 5
+            row[k + 1] = 1 if load is None else load
+            row[k + 3] = 0 if load is None else 1
+            rows.append(row)
+    elif topology == "midpoint":
+        rows.append([0, 0, 0, 1, -1])
+        load = midpoint_load_ohm
+        rows.append([0, 1, 1, 0, 0] if load is None else [0, load, load, 1, 0])
+    else:
+        raise ValueError("topology must be separate or midpoint")
+    return rows
+
+
 def solve_network(network, topology):
     """Solve Ip,I1,I2,V1,V2 together for 'separate' or 'midpoint'.
 
@@ -152,17 +170,6 @@ def solve_network(network, topology):
     matrix = [[z[0][0] + network.source_z_ohm, z[0][1], z[0][2], 0, 0],
               [z[1][0], z[1][1], z[1][2], -1, 0],
               [z[2][0], z[2][1], z[2][2], 0, -1]]
-    if topology == "separate":
-        for k, load in enumerate(network.separate_loads_ohm):
-            row = [0] * 5
-            row[k + 1] = 1 if load is None else load
-            row[k + 3] = 0 if load is None else 1
-            matrix.append(row)
-    elif topology == "midpoint":
-        matrix.append([0, 0, 0, 1, -1])
-        load = network.midpoint_load_ohm
-        matrix.append([0, 1, 1, 0, 0] if load is None else [0, load, load, 1, 0])
-    else:
-        raise ValueError("topology must be separate or midpoint")
+    matrix.extend(termination_rows(network.separate_loads_ohm, network.midpoint_load_ohm, topology))
     answer = solve_dense(matrix, [network.drive_v_rms, 0, 0, 0, 0])
     return Solution(tuple(answer[:3]), tuple(answer[3:]))
