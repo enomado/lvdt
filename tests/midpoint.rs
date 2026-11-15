@@ -15,6 +15,12 @@ use lvdt::display::{
     ScreenMode,
     render,
 };
+use lvdt::firmware::{
+    Firmware,
+    MidpointProfile,
+    ReadoutFrame,
+    ReadoutMode,
+};
 use lvdt::iq::{
     DemodulatedSample,
     channel_quality,
@@ -174,14 +180,53 @@ impl DrawTarget for Screen {
     }
 }
 
-fn screen(sample: &DemodulatedSample, mode: ScreenMode) -> Screen {
+fn screen(frame: &ReadoutFrame, mode: ScreenMode) -> Screen {
     let mut output = Screen([false; 128 * 32]);
-    render(&mut output, sample, PgaGain::X16, PgaGain::X2, mode).unwrap();
+    render(&mut output, Some(frame), ReadoutMode::Midpoint, mode).unwrap();
     output
 }
 
+fn firmware(positive: &DemodulatedSample) -> Firmware {
+    let input =
+        |channel| InputCalibration::new(channel, VoltsPerAdcCount(1.65 / 2048.0), Polarity::Normal).unwrap();
+    let inputs = MidpointInputs::new(
+        input(InputChannel::A),
+        input(InputChannel::B),
+        RmsVolts(0.0002),
+        SignalLimits::new(PeakVolts(0.05), RmsVolts(0.0002)).unwrap(),
+    )
+    .unwrap();
+    let phase = inputs
+        .calibrate_phase(&window(*positive), PeakVolts(0.001), unverified())
+        .unwrap();
+    let mut profile = MidpointProfile::new(
+        inputs,
+        MidpointNormalization::ReferencePeakRatio,
+        Polarity::Normal,
+    );
+    profile.set_phase(PgaGain::X16, PgaGain::X2, phase);
+    let mut firmware = Firmware::new(64, Some(profile));
+    firmware.select_mode(ReadoutMode::Midpoint);
+    firmware
+}
+
+fn window(sample: DemodulatedSample) -> MeasuredWindow {
+    MeasuredWindow {
+        sample,
+        gain_a: PgaGain::X16,
+        gain_b: PgaGain::X2,
+    }
+}
+
+fn unverified() -> DiagnosticEvidence {
+    DiagnosticEvidence {
+        excitation: ExcitationEvidence::Unverified,
+        sensor:     SensorIntegrity::Unverified,
+    }
+}
+
 #[test]
-fn midpoint_direction_survives_iq_but_is_lost_in_current_position_screen() {
+fn midpoint_direction_survives_iq_and_selected_midpoint_position_screen() {
     let samples = study();
     let at = |x: Micrometers| adc(samples.iter().find(|s| (s.x.0 - x.0).abs() < 1e-9).unwrap());
     let left = at(Micrometers(-10.0));
@@ -193,7 +238,11 @@ fn midpoint_direction_survives_iq_but_is_lost_in_current_position_screen() {
     assert!(left.a.i < 0 && right.a.i > 0);
     assert_eq!(left.a.i, -right.a.i);
     assert_eq!(left.a.q, -right.a.q);
-    assert_eq!(
+    let firmware = firmware(&right);
+    let left = firmware.measure_window(window(left), unverified());
+    let right = firmware.measure_window(window(right), unverified());
+    assert!(left.reading.is_ok() && right.reading.is_ok());
+    assert_ne!(
         screen(&left, ScreenMode::Position),
         screen(&right, ScreenMode::Position)
     );
@@ -204,12 +253,36 @@ fn midpoint_direction_survives_iq_but_is_lost_in_current_position_screen() {
 }
 
 #[test]
-fn valid_midpoint_null_is_rejected_by_current_individual_winding_quality() {
+fn valid_midpoint_null_bypasses_individual_winding_quality_in_selected_readout() {
     let samples = study();
     let centre = adc(samples.iter().find(|sample| sample.x.0 == 0.0).unwrap());
     assert_eq!(centre.a.magnitude(), 0.0);
     assert!(channel_quality(centre.a, centre.stats_a).low_signal);
     assert!(channel_quality(centre.b, centre.stats_b).ok());
+    let positive = adc(samples.iter().find(|sample| sample.x.0 == 10.0).unwrap());
+    let frame = firmware(&positive).measure_window(window(centre), unverified());
+    assert!(frame.reading.is_ok());
+    assert!(!frame.reading.unwrap().is_verified());
+    let (i, q) = lvdt::display::format_frame(&frame, ScreenMode::Position);
+    assert_eq!(i.as_str(), "MI?+0.00e0r");
+    assert_eq!(q.as_str(), "MQ?+0.00e0r");
+
+    // A frame belonging to another selection cannot flash old numbers while
+    // the newly selected readout is acquiring its first homogeneous window.
+    let mut stale = frame;
+    stale.mode = ReadoutMode::Separate;
+    let mut output = Screen([false; 128 * 32]);
+    render(
+        &mut output,
+        Some(&stale),
+        ReadoutMode::Midpoint,
+        ScreenMode::Position,
+    )
+    .unwrap();
+    let mut waiting = Screen([false; 128 * 32]);
+    render(&mut waiting, None, ReadoutMode::Midpoint, ScreenMode::Position).unwrap();
+    assert_eq!(output, waiting);
+    assert_ne!(output, screen(&frame, ScreenMode::Position));
 }
 
 #[test]

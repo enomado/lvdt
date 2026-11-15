@@ -1,4 +1,4 @@
-//! Однокнопочный декодер «как у фонариков»: распознаёт паттерны S, L, SS, LSS.
+//! Однокнопочный декодер «как у фонариков»: распознаёт S, L, SS, LSS, LL.
 //!
 //! Логика чисто host‑testable: `ButtonFsm::step(now_ms, raw_pressed)` принимает
 //! текущее время в миллисекундах и сырое состояние пина, возвращает `Some(action)`
@@ -24,8 +24,9 @@
 //! | `L`      | Long              |
 //! | `SS`     | DoubleShort       |
 //! | `LSS`    | LongShortShort    |
+//! | `LL`     | DoubleLong        |
 //!
-//! Нераспознанные последовательности (например `SSS`, `LL`, `LS`) тихо
+//! Нераспознанные последовательности (например `SSS`, `LS`) тихо
 //! отбрасываются после gap timeout — это даёт пользователю «escape», когда он
 //! передумал.
 
@@ -46,6 +47,7 @@ pub enum ButtonAction {
     Long,
     DoubleShort,
     LongShortShort,
+    DoubleLong,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +145,7 @@ fn decode(p: &[ClickKind]) -> Option<ButtonAction> {
         [Long] => Some(ButtonAction::Long),
         [Short, Short] => Some(ButtonAction::DoubleShort),
         [Long, Short, Short] => Some(ButtonAction::LongShortShort),
+        [Long, Long] => Some(ButtonAction::DoubleLong),
         _ => None,
     }
 }
@@ -208,6 +211,18 @@ mod tests {
             (1100, 1200, true), // S
         ]);
         assert_eq!(&actions[..], &[ButtonAction::LongShortShort]);
+    }
+
+    #[test]
+    fn double_long_selects_readout_without_consuming_single_long() {
+        assert_eq!(
+            &drive(&[(100, 700, true), (850, 1450, true)])[..],
+            &[ButtonAction::DoubleLong]
+        );
+        assert_eq!(
+            &drive(&[(100, 700, true), (1500, 2100, true)])[..],
+            &[ButtonAction::Long, ButtonAction::Long]
+        );
     }
 
     #[test]

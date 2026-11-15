@@ -11,6 +11,11 @@ use embedded_graphics::text::{
 };
 use profont::PROFONT_14_POINT;
 
+use crate::firmware::{
+    ReadoutError,
+    ReadoutFrame,
+    ReadoutMode,
+};
 use crate::iq::{
     ChannelStats,
     DemodulatedSample,
@@ -18,30 +23,35 @@ use crate::iq::{
     REFERENCE_MAGNITUDE_I64,
     channel_quality,
 };
+use crate::measurement::{
+    ElectricalReading,
+    InputChannel,
+    InputFault,
+    MeasurementError,
+    MidpointResponse,
+};
 use crate::pga::PgaGain;
 
 /// Режим экрана. Переключается одной USER‑кнопкой по «фонарным» паттернам:
 /// short → Status (по умолчанию), double‑short → Phase, long → Position,
-/// long+short+short → Raw debug. Маппинг живёт в `main.rs::apply_button`.
+/// long+short+short → Raw debug. LL отдельно меняет способ съёма в main.rs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ScreenMode {
-    /// Магнитуда + qualifier + gain по каналам — то, что раньше было всегда.
+    /// Раздельно: магнитуда/качество/gain. Средняя точка: измеренная опора.
     #[default]
     Status,
-    /// Фаза каждого канала в градусах относительно DAC.
+    /// Раздельно: фаза относительно DAC. Средняя точка: калиброванные I/Q.
     Phase,
-    /// Большой `(B−A)/(B+A)` нормированный на gain — центрированная позиция
-    /// сердечника LVDT.
+    /// Раздельно: `(B−A)/(B+A)`. Средняя точка: знаковые I/Q в В или В/В.
     Position,
-    /// Sat counters + harmonic distortion fraction для отладки тракта.
+    /// Раздельно: рельсы/форма. Средняя точка: приобретённые gain и рельсы.
     Raw,
 }
 
 pub fn render<D>(
     display: &mut D,
-    demod: &DemodulatedSample,
-    gain_a: PgaGain,
-    gain_b: PgaGain,
+    frame: Option<&ReadoutFrame>,
+    selected: ReadoutMode,
     mode: ScreenMode,
 ) -> Result<(), D::Error>
 where
@@ -55,11 +65,17 @@ where
         .text_color(BinaryColor::On)
         .build();
 
-    let (top, bot) = match mode {
-        ScreenMode::Status => format_status(demod, gain_a, gain_b),
-        ScreenMode::Phase => format_phase(demod, gain_a, gain_b),
-        ScreenMode::Position => format_position(demod, gain_a, gain_b),
-        ScreenMode::Raw => format_raw(demod),
+    let (top, bot) = match frame.filter(|frame| frame.mode == selected) {
+        Some(frame) => format_frame(frame, mode),
+        None => {
+            (
+                line(match selected {
+                    ReadoutMode::Separate => "SEP WAIT",
+                    ReadoutMode::Midpoint => "MID WAIT",
+                }),
+                line("ACQUIRING"),
+            )
+        }
     };
 
     Text::with_baseline(&top, Point::new(0, 0), style, Baseline::Top).draw(display)?;
@@ -67,7 +83,128 @@ where
     Ok(())
 }
 
-type Line = heapless::String<16>;
+pub type Line = heapless::String<16>;
+
+fn line(text: &str) -> Line {
+    Line::try_from(text).unwrap()
+}
+
+/// Text and raster rendering share one formatter; midpoint never uses the
+/// individual-winding low-signal/THD diagnostic for its differential null.
+pub fn format_frame(frame: &ReadoutFrame, mode: ScreenMode) -> (Line, Line) {
+    let window = &frame.window;
+    let demod = &window.sample;
+    if frame.mode == ReadoutMode::Separate {
+        return match mode {
+            ScreenMode::Status => format_status(demod, window.gain_a, window.gain_b),
+            ScreenMode::Phase => format_phase(demod, window.gain_a, window.gain_b),
+            ScreenMode::Position => format_position(frame),
+            ScreenMode::Raw => format_raw(demod),
+        };
+    }
+    let measurement = match frame.reading {
+        Ok(measurement) => measurement,
+        Err(error) => {
+            return (
+                line(match error {
+                    ReadoutError::MidpointSetup => "MID SETUP",
+                    ReadoutError::PhaseUncalibrated => "MID PHASE",
+                    ReadoutError::Measurement(_) => "MID --",
+                }),
+                match error {
+                    ReadoutError::MidpointSetup => line("NO PROFILE"),
+                    ReadoutError::PhaseUncalibrated => gain_line(window.gain_a, window.gain_b),
+                    ReadoutError::Measurement(error) => measurement_error_line(error),
+                },
+            );
+        }
+    };
+    let ElectricalReading::Midpoint(value) = measurement.electrical else {
+        unreachable!("frame mode matches readout")
+    };
+    let qualification = if measurement.is_verified() { '.' } else { '?' };
+    match mode {
+        ScreenMode::Position | ScreenMode::Phase => {
+            // Rectangular response is defined at zero. No atan2 of the
+            // differential input, phase unwrapping or direction by magnitude.
+            let (i, q, unit) = match value.response {
+                MidpointResponse::InputPeakVolts(v) => (v.in_phase.0, v.quadrature.0, 'v'),
+                MidpointResponse::ReferencePeakRatio(v) => (v.in_phase.0, v.quadrature.0, 'r'),
+            };
+            (
+                component_line('I', qualification, i, unit),
+                component_line('Q', qualification, q, unit),
+            )
+        }
+        ScreenMode::Status => {
+            let mut top = Line::new();
+            write!(&mut top, "MID{} REF", qualification).unwrap();
+            (
+                top,
+                component_line('R', qualification, value.reference_peak.0, 'v'),
+            )
+        }
+        ScreenMode::Raw => {
+            let mut bot = Line::new();
+            write!(
+                &mut bot,
+                "{}A{:03} B{:03}",
+                qualification,
+                demod.stats_a.sat_count.min(999),
+                demod.stats_b.sat_count.min(999)
+            )
+            .unwrap();
+            (gain_line(window.gain_a, window.gain_b), bot)
+        }
+    }
+}
+
+fn component_line(axis: char, qualification: char, value: f32, unit: char) -> Line {
+    let mut text = Line::new();
+    // A two-digit negative exponent consumes one extra OLED column.
+    if value != 0.0 && value.abs() < 1.0e-9 {
+        write!(&mut text, "M{}{}{:+.1e}{}", axis, qualification, value, unit).unwrap();
+    } else {
+        write!(&mut text, "M{}{}{:+.2e}{}", axis, qualification, value, unit).unwrap();
+    }
+    text
+}
+
+fn gain_line(a: PgaGain, b: PgaGain) -> Line {
+    let mut text = Line::new();
+    write!(&mut text, "Ax{} Bx{}", a.as_num(), b.as_num()).unwrap();
+    text
+}
+
+fn measurement_error_line(error: MeasurementError) -> Line {
+    match error {
+        MeasurementError::NoExcitation => line("NO EXCIT"),
+        MeasurementError::SensorFault => line("SENSOR FAULT"),
+        MeasurementError::Input { channel, fault } => {
+            let mut text = Line::new();
+            write!(
+                &mut text,
+                "{} {}",
+                match channel {
+                    InputChannel::A => 'A',
+                    InputChannel::B => 'B',
+                },
+                match fault {
+                    InputFault::Clipping => "CLIP",
+                    InputFault::LowFundamental => "LOW",
+                    InputFault::ExcessResidual => "RESIDUAL",
+                    InputFault::InvalidStatistics => "BAD STATS",
+                }
+            )
+            .unwrap();
+            text
+        }
+        MeasurementError::InvalidCalibrationLevel | MeasurementError::CalibrationSignalTooSmall => {
+            line("CAL LEVEL")
+        }
+        MeasurementError::NonFinite => line("NONFINITE"),
+    }
+}
 
 fn format_status(demod: &DemodulatedSample, gain_a: PgaGain, gain_b: PgaGain) -> (Line, Line) {
     let a = demod.a.deviation();
@@ -103,8 +240,16 @@ fn format_phase(demod: &DemodulatedSample, gain_a: PgaGain, gain_b: PgaGain) -> 
     let qa = channel_quality(demod.a, demod.stats_a);
     let qb = channel_quality(demod.b, demod.stats_b);
     (
-        format_phase_line('A', qa.symbol(), gain_a, a.phase_mrad),
-        format_phase_line('B', qb.symbol(), gain_b, b.phase_mrad),
+        if qa.ok() {
+            format_phase_line('A', qa.symbol(), gain_a, a.phase_mrad)
+        } else {
+            line("A phase --")
+        },
+        if qb.ok() {
+            format_phase_line('B', qb.symbol(), gain_b, b.phase_mrad)
+        } else {
+            line("B phase --")
+        },
     )
 }
 
@@ -126,14 +271,16 @@ fn format_phase_line(label: char, symbol: char, gain: PgaGain, phase_mrad: f32) 
     buf
 }
 
-/// Возвращает амплитуду канала, скорректированную на текущий PGA gain — то
+/// Возвращает амплитуду канала, скорректированную на PGA gain снятого окна — то
 /// есть «как если бы PGA не было». Это позволяет считать `(B−A)/(B+A)` в
 /// сравнимых единицах даже когда AGC поставил каналы на разные ступени.
 fn normalized_mag(iq: Iq, gain: PgaGain) -> f32 {
     iq.magnitude() / gain.as_num() as f32
 }
 
-fn format_position(demod: &DemodulatedSample, gain_a: PgaGain, gain_b: PgaGain) -> (Line, Line) {
+fn format_position(frame: &ReadoutFrame) -> (Line, Line) {
+    let demod = &frame.window.sample;
+    let (gain_a, gain_b) = (frame.window.gain_a, frame.window.gain_b);
     let ma = normalized_mag(demod.a, gain_a);
     let mb = normalized_mag(demod.b, gain_b);
     let qa = channel_quality(demod.a, demod.stats_a);
@@ -145,13 +292,22 @@ fn format_position(demod: &DemodulatedSample, gain_a: PgaGain, gain_b: PgaGain) 
     // Порог: каждая из mag_a/mag_b в норме ~ 1e8 при full‑scale, 1e6 — это
     // уже глубокий low‑signal, считать положение бессмысленно.
     let sum = ma + mb;
-    let position_ok = qa.ok() && qb.ok() && sum > 1.0e6;
-    let pos_pct = if position_ok { (mb - ma) / sum * 100.0 } else { 0.0 };
+    let reading = frame.reading.ok().filter(|_| qa.ok() && qb.ok() && sum > 1.0e6);
 
     let mut top = Line::new();
-    if position_ok {
-        // "POS +12.34%" = 11 chars, "POS -100.0%" = 11. Берём 4 знач. знака.
-        let _ = write!(&mut top, "POS{:>+7.2}%", pos_pct.clamp(-100.0, 100.0));
+    if let Some(measurement) = reading {
+        let ElectricalReading::Separate(value) = measurement.electrical else {
+            unreachable!("separate screen")
+        };
+        let pos_pct = value.difference_over_sum.0 * 100.0;
+        // "POS? +12.34%" и "POS?-100.00%" укладываются в 12 колонок.
+        let qualification = if measurement.is_verified() { '.' } else { '?' };
+        let _ = write!(
+            &mut top,
+            "POS{}{:>+7.2}%",
+            qualification,
+            pos_pct.clamp(-100.0, 100.0)
+        );
     } else {
         let _ = write!(&mut top, "POS    --  ");
     }
@@ -291,6 +447,21 @@ mod arm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn position(demod: &DemodulatedSample, a: PgaGain, b: PgaGain) -> (Line, Line) {
+        let frame = crate::firmware::Firmware::new(1, None).measure_window(
+            crate::measurement::MeasuredWindow {
+                sample: *demod,
+                gain_a: a,
+                gain_b: b,
+            },
+            crate::measurement::DiagnosticEvidence {
+                excitation: crate::measurement::ExcitationEvidence::Unverified,
+                sensor:     crate::measurement::SensorIntegrity::Unverified,
+            },
+        );
+        format_position(&frame)
+    }
     use crate::iq::{
         ChannelStats,
         Iq,
@@ -345,8 +516,8 @@ mod tests {
             *sample = crate::iq::pack_dual_adc(centred, centred);
         }
         let demod = crate::iq::demodulate_block(&block, 0);
-        let (top, bot) = format_position(&demod, PgaGain::X4, PgaGain::X4);
-        assert_eq!(top.as_str(), "POS  +0.00%");
+        let (top, bot) = position(&demod, PgaGain::X4, PgaGain::X4);
+        assert_eq!(top.as_str(), "POS?  +0.00%");
         // bot — qualifier+gains; A и B одинаковые, лишь бы влезло.
         assert!(bot.len() <= 12, "'{}' too wide", bot);
     }
@@ -360,7 +531,7 @@ mod tests {
             *sample = crate::iq::pack_dual_adc(ADC_MID_SCALE as u16, b);
         }
         let demod = crate::iq::demodulate_block(&block, 0);
-        let (top, _bot) = format_position(&demod, PgaGain::X4, PgaGain::X4);
+        let (top, _bot) = position(&demod, PgaGain::X4, PgaGain::X4);
         // Канал A low-signal, поэтому позицию не показываем: это невалидная
         // LVDT-пара, даже если формула дала бы +100%.
         assert_eq!(top.as_str(), "POS    --  ");
@@ -387,8 +558,8 @@ mod tests {
         // Здесь raw равны → нормализованные становятся неравными:
         // POS = (mb/16 - ma/4)/(mb/16 + ma/4) при ma=mb даёт
         // (1/16 - 1/4)/(1/16 + 1/4) = (1-4)/(1+4) = -3/5 = -60.00%.
-        let (top, _) = format_position(&demod, PgaGain::X4, PgaGain::X16);
-        assert_eq!(top.as_str(), "POS -60.00%");
+        let (top, _) = position(&demod, PgaGain::X4, PgaGain::X16);
+        assert_eq!(top.as_str(), "POS? -60.00%");
     }
 
     #[test]
@@ -398,7 +569,7 @@ mod tests {
             *sample = crate::iq::pack_dual_adc(DAC_SINE_LUT[k], DAC_SINE_LUT[k]);
         }
         let demod = crate::iq::demodulate_block(&block, 0);
-        let (top, bot) = format_position(&demod, PgaGain::X2, PgaGain::X2);
+        let (top, bot) = position(&demod, PgaGain::X2, PgaGain::X2);
         assert_eq!(top.as_str(), "POS    --  ");
         assert!(bot.as_str().contains('S'), "bot='{}'", bot);
     }
@@ -412,7 +583,7 @@ mod tests {
             *sample = crate::iq::pack_dual_adc(centred, centred);
         }
         let demod = crate::iq::demodulate_block(&block, 0);
-        let (top, bot) = format_position(&demod, PgaGain::X2, PgaGain::X2);
+        let (top, bot) = position(&demod, PgaGain::X2, PgaGain::X2);
         assert_eq!(top.as_str(), "POS    --  ");
         assert!(bot.as_str().contains('H'), "bot='{}'", bot);
     }
@@ -420,7 +591,7 @@ mod tests {
     #[test]
     fn position_silence_renders_dashes() {
         let demod = crate::iq::DemodulatedSample::default();
-        let (top, _) = format_position(&demod, PgaGain::X2, PgaGain::X2);
+        let (top, _) = position(&demod, PgaGain::X2, PgaGain::X2);
         assert_eq!(top.as_str(), "POS    --  ");
     }
 

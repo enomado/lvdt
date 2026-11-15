@@ -18,18 +18,9 @@ rtic_monotonics::systick_monotonic!(Mono, 1_000);
 )]
 mod app {
     use embedded_hal::digital::InputPin as _;
-    use lvdt::agc::{
-        self,
-        Agc,
-    };
     use lvdt::button::{
         ButtonAction,
         ButtonFsm,
-    };
-    use lvdt::clocks;
-    use lvdt::cordic::{
-        self,
-        CordicHw,
     };
     use lvdt::display::{
         self,
@@ -40,18 +31,28 @@ mod app {
         self,
         Excitation,
     };
-    use lvdt::iq::{
-        self,
-        DemodulatedSample,
+    use lvdt::firmware::{
+        Firmware,
+        ReadoutFrame,
+        ReadoutMode,
+    };
+    use lvdt::measurement::{
+        DiagnosticEvidence,
+        ExcitationEvidence,
+        SensorIntegrity,
     };
     use lvdt::pga::{
         self,
         Pga,
-        PgaGain,
     };
     use lvdt::sampling::{
         self,
         Sampling,
+    };
+    use lvdt::{
+        clocks,
+        iq,
+        readout_config,
     };
     use rtic_monotonics::systick::prelude::*;
     use stm32g4xx_hal::gpio::Input;
@@ -60,7 +61,6 @@ mod app {
         ADC1,
         ADC2,
         ADC12_COMMON,
-        CORDIC,
         DAC1,
         DMA1,
         GPIOA,
@@ -102,15 +102,14 @@ mod app {
         excitation: Excitation,
         sampling:   Sampling,
         dma1:       DMA1,
-        cordic:     CordicHw,
         pga:        Pga,
     }
 
     #[shared]
     struct Shared {
-        latest:      Option<DemodulatedSample>,
-        gains:       (PgaGain, PgaGain),
-        screen_mode: ScreenMode,
+        latest:       Option<ReadoutFrame>,
+        readout_mode: ReadoutMode,
+        screen_mode:  ScreenMode,
     }
 
     #[local]
@@ -120,10 +119,8 @@ mod app {
         _dma1:        DMA1,
         adc_tc_count: u32,
         display:      MyDisplay,
-        cordic:       CordicHw,
-        accum:        iq::Accumulator,
+        firmware:     Firmware,
         pga:          Pga,
-        agc:          Agc,
         button_pin:   ButtonPin,
         button_fsm:   ButtonFsm,
     }
@@ -151,7 +148,6 @@ mod app {
             cx.device.ADC1,
             cx.device.ADC2,
             cx.device.ADC12_COMMON,
-            cx.device.CORDIC,
             &mut rcc,
         );
 
@@ -167,9 +163,9 @@ mod app {
 
         (
             Shared {
-                latest:      None,
-                gains:       initial_gains,
-                screen_mode: ScreenMode::default(),
+                latest:       None,
+                readout_mode: ReadoutMode::Separate,
+                screen_mode:  ScreenMode::default(),
             },
             Local {
                 _excitation:  signal.excitation,
@@ -177,10 +173,8 @@ mod app {
                 _dma1:        signal.dma1,
                 adc_tc_count: 0,
                 display:      ui.display,
-                cordic:       signal.cordic,
-                accum:        iq::Accumulator::new(),
+                firmware:     Firmware::new(SMOOTHING_BLOCKS, readout_config::midpoint_profile()),
                 pga:          signal.pga,
-                agc:          Agc::new(),
                 button_pin:   ui.button_pin,
                 button_fsm:   ButtonFsm::new(),
             },
@@ -212,7 +206,6 @@ mod app {
         adc1: ADC1,
         adc2: ADC2,
         adc12_common: ADC12_COMMON,
-        cordic_hw: CORDIC,
         rcc: &mut Rcc,
     ) -> SignalChain {
         let excitation = excitation::configure(dac1, tim6, &mut dma1, rcc);
@@ -221,13 +214,11 @@ mod app {
         // должны выдавать осмысленный сигнал, иначе в первом блоке будут нули.
         let pga = pga::configure(opamp, rcc);
         let sampling = sampling::configure(adc1, adc2, adc12_common, &mut dma1, rcc);
-        let cordic = cordic::configure(cordic_hw, rcc);
 
         SignalChain {
             excitation,
             sampling,
             dma1,
-            cordic,
             pga,
         }
     }
@@ -239,11 +230,13 @@ mod app {
         }
     }
 
-    #[task(binds = DMA1_CH2, priority = 5, local = [adc_tc_count, cordic, accum, pga, agc], shared = [latest, gains])]
+    #[task(binds = DMA1_CH2, priority = 5, local = [adc_tc_count, firmware, pga], shared = [latest, readout_mode])]
     fn adc_dma(mut cx: adc_dma::Context) {
-        let (ready, te) = sampling::ack_dma();
-        if te {
-            defmt::error!("ADC DMA TEIF");
+        let (ready, discontinuity) = sampling::ack_dma();
+        if discontinuity {
+            cx.local.firmware.invalidate();
+            cx.shared.latest.lock(|l| *l = None);
+            defmt::error!("ADC DMA lost block or transfer error; window discarded");
             return;
         }
         let Some(block) = ready else {
@@ -252,70 +245,45 @@ mod app {
         *cx.local.adc_tc_count = cx.local.adc_tc_count.wrapping_add(1);
         let buf = sampling::snapshot(block);
         let demod = iq::demodulate_block(&buf, *cx.local.adc_tc_count);
-        cx.local.accum.push(&demod);
-        if cx.local.accum.count() >= SMOOTHING_BLOCKS {
-            let avg = cx.local.accum.drain_average(*cx.local.adc_tc_count);
-            // AGC решает по усреднённому окну — там шум на √N меньше,
-            // решение стабильнее, чем по одиночному блоку. Меняет gain
-            // прямо здесь, до публикации `latest`, чтобы экран и хост
-            // видели уже новый PGA вместе с новой магнитудой.
-            let (ca, cb) = agc::tick(cx.local.agc, &avg, cx.local.pga);
-            let new_gains = (cx.local.pga.gain_a(), cx.local.pga.gain_b());
-            (&mut cx.shared.latest, &mut cx.shared.gains).lock(|l, g| {
-                *l = Some(avg);
-                *g = new_gains;
-            });
-            if ca || cb {
+        let selected = cx.shared.readout_mode.lock(|m| *m);
+        cx.local.firmware.select_mode(selected);
+        // No independent continuity/excitation source is implemented here.
+        // A configured midpoint readout may verify its measured monitor;
+        // sensor continuity remains explicitly Unverified.
+        let evidence = DiagnosticEvidence {
+            excitation: ExcitationEvidence::Unverified,
+            sensor:     SensorIntegrity::Unverified,
+        };
+        if let Some(frame) = cx.local.firmware.push(demod, cx.local.pga, evidence) {
+            cx.shared.latest.lock(|l| *l = Some(frame));
+            if *cx.local.adc_tc_count & 0x3ff < SMOOTHING_BLOCKS {
                 defmt::info!(
-                    "agc: gain A=x{=u8} B=x{=u8} (changed A={=bool} B={=bool})",
-                    new_gains.0.as_num(),
-                    new_gains.1.as_num(),
-                    ca,
-                    cb,
+                    "window={=u32} midpoint={=bool} acquired gain A=x{=u8} B=x{=u8}, next A=x{=u8} B=x{=u8}, readout_ok={=bool} verified={=bool}",
+                    frame.window.sample.sequence,
+                    selected == ReadoutMode::Midpoint,
+                    frame.window.gain_a.as_num(),
+                    frame.window.gain_b.as_num(),
+                    cx.local.pga.gain_a().as_num(),
+                    cx.local.pga.gain_b().as_num(),
+                    frame.reading.is_ok(),
+                    frame.reading.is_ok_and(|r| r.is_verified()),
                 );
             }
         }
-        // Дорогой CORDIC + defmt над RTT остаются децимированными, иначе на
-        // 2.5 kHz блоков лог захлебнётся; экран читает `latest` каждые 50 мс.
-        if *cx.local.adc_tc_count & 0x3ff != 0 {
-            return;
-        }
-        let qa = iq::channel_quality(demod.a, demod.stats_a);
-        let qb = iq::channel_quality(demod.b, demod.stats_b);
-        let a = cordic::deviation(cx.local.cordic, demod.a);
-        let b = cordic::deviation(cx.local.cordic, demod.b);
-        defmt::info!(
-            "tc={=u32} A[{=str} x{=u8} M={=f32}% P={=f32}mr sat={=u16}] B[{=str} x{=u8} M={=f32}% P={=f32}mr sat={=u16}] ΔM={=f32}% ΔP={=f32}mr",
-            *cx.local.adc_tc_count,
-            qa.symbol_str(),
-            cx.local.pga.gain_a().as_num(),
-            a.mag_pct,
-            a.phase_mrad,
-            demod.stats_a.sat_count,
-            qb.symbol_str(),
-            cx.local.pga.gain_b().as_num(),
-            b.mag_pct,
-            b.phase_mrad,
-            demod.stats_b.sat_count,
-            a.mag_pct - b.mag_pct,
-            a.phase_mrad - b.phase_mrad,
-        );
     }
 
-    #[task(priority = 1, local = [display], shared = [latest, gains, screen_mode])]
+    #[task(priority = 1, local = [display], shared = [latest, readout_mode, screen_mode])]
     async fn refresh_display(mut cx: refresh_display::Context) {
         loop {
-            let (snapshot, gains, mode) = (
+            let (snapshot, selected, mode) = (
                 &mut cx.shared.latest,
-                &mut cx.shared.gains,
+                &mut cx.shared.readout_mode,
                 &mut cx.shared.screen_mode,
             )
                 .lock(|l, g, m| (*l, *g, *m));
-            if let Some(d) = snapshot {
-                cx.local.display.clear_buffer();
-                let _ = display::render(cx.local.display, &d, gains.0, gains.1, mode);
-                let _ = cx.local.display.flush();
-            }
+            cx.local.display.clear_buffer();
+            let _ = display::render(cx.local.display, snapshot.as_ref(), selected, mode);
+            let _ = cx.local.display.flush();
             Mono::delay(50.millis()).await;
         }
     }
@@ -329,10 +297,11 @@ mod app {
     /// | SS      | Phase           |
     /// | L       | Position        |
     /// | LSS     | Raw debug       |
+    /// | LL      | Separate ↔ Midpoint (обработка, без коммутации проводов) |
     ///
-    /// Любой нераспознанный набор кликов (SSS, LL, ...) тихо отбрасывается
+    /// Любой нераспознанный набор кликов (SSS, LS, ...) тихо отбрасывается
     /// `ButtonFsm::decode` после `INTERCLICK_GAP_MS` без нового нажатия.
-    #[task(priority = 1, local = [button_pin, button_fsm], shared = [screen_mode])]
+    #[task(priority = 1, local = [button_pin, button_fsm], shared = [screen_mode, readout_mode, latest])]
     async fn button_poll(mut cx: button_poll::Context) {
         loop {
             let now_ms = Mono::now().duration_since_epoch().to_millis() as u32;
@@ -341,13 +310,31 @@ mod app {
             // embedded-hal 1.0 — `local` уже даёт &mut.
             let pressed = cx.local.button_pin.is_high().unwrap_or(false);
             if let Some(action) = cx.local.button_fsm.step(now_ms, pressed) {
-                let new_mode = mode_for_action(action);
-                cx.shared.screen_mode.lock(|m| *m = new_mode);
-                defmt::info!(
-                    "button: {=str} → screen={=str}",
-                    action_str(action),
-                    screen_str(new_mode),
-                );
+                if action == ButtonAction::DoubleLong {
+                    let selected = (
+                        &mut cx.shared.readout_mode,
+                        &mut cx.shared.screen_mode,
+                        &mut cx.shared.latest,
+                    )
+                        .lock(|m, screen, latest| {
+                            *m = m.toggled();
+                            *screen = ScreenMode::Position;
+                            *latest = None;
+                            *m
+                        });
+                    defmt::info!(
+                        "button LL: midpoint={=bool}; external wiring unchanged",
+                        selected == ReadoutMode::Midpoint
+                    );
+                } else {
+                    let new_mode = mode_for_action(action);
+                    cx.shared.screen_mode.lock(|m| *m = new_mode);
+                    defmt::info!(
+                        "button: {=str} → screen={=str}",
+                        action_str(action),
+                        screen_str(new_mode)
+                    );
+                }
             }
             Mono::delay(BUTTON_POLL_MS.millis()).await;
         }
@@ -359,6 +346,7 @@ mod app {
             ButtonAction::DoubleShort => ScreenMode::Phase,
             ButtonAction::Long => ScreenMode::Position,
             ButtonAction::LongShortShort => ScreenMode::Raw,
+            ButtonAction::DoubleLong => unreachable!("handled as readout selection"),
         }
     }
 
@@ -368,6 +356,7 @@ mod app {
             ButtonAction::Long => "L",
             ButtonAction::DoubleShort => "SS",
             ButtonAction::LongShortShort => "LSS",
+            ButtonAction::DoubleLong => "LL",
         }
     }
 

@@ -1,14 +1,16 @@
 //! AGC: подбираем gain PGA так, чтобы магнитуда I/Q жила в окне 25–75% от
 //! REFERENCE. Раз в окно усреднения (`SMOOTHING_BLOCKS` блоков ≈ 25.6 мс)
-//! считаем решение по каждому каналу, но применяем общую ступень к A и B:
+//! считаем решение по каждому каналу. Для раздельных вторичек — общая ступень:
 //! при клиппинге или «горячем» сигнале любого канала оба идут вниз, вверх
 //! оба идут только если оба слабые. Между ступенями lockout
 //! `LOCKOUT_WINDOWS`, чтобы не зацикливаться: каждый шаг это фактор 2× по
 //! магнитуде, окно 3× даёт запас.
+//! Средняя точка и измеренная опора используют `tick_independent`: ноль
+//! разностного входа может довести только его PGA до ×64, не перегружая опору.
 //!
 //! Ширина шагов и пороги выбраны под фиксированные ступени PGA ×2/×4/.../×64
-//! ([RM0440 §16.3.5][RM]). Шаг 6 ступеней = 2⁶ = 64×, что покрывает
-//! динамику типичных вторичек LVDT (~50 мВ … 3.3 В) одной ручкой.
+//! ([RM0440 §16.3.5][RM]). Шесть ступеней ×2…×64 дают диапазон изменения
+//! усиления 32×; допустимые входные напряжения зависят от смещения и тракта.
 //!
 //! [RM]: https://www.st.com/resource/en/reference_manual/rm0440-stm32g4xx-stmicroelectronics.pdf
 
@@ -35,9 +37,8 @@ const LOW_DEN: i64 = 16;
 const HIGH_NUM: i64 = 9;
 const HIGH_DEN: i64 = 16;
 /// После каждой смены gain пропускаем столько окон усреднения, прежде чем
-/// принимать следующее решение по этому каналу. 1 окно достаточно: PGA
-/// settles за ~1 µs (RM0440), но нам нужно полностью «новых» N блоков
-/// в аккумуляторе, чтобы магнитуда успела отразить новый gain.
+/// принимать следующее решение по этому каналу. Переходные DMA-блоки
+/// отбрасывает вызывающий код; этот lockout задаёт лишь гистерезис AGC.
 const LOCKOUT_WINDOWS: u8 = 1;
 
 /// Решение AGC по одному каналу. Не зависит от текущего gain — `Pga` сам
@@ -53,11 +54,19 @@ pub fn decide(iq: Iq, stats: ChannelStats) -> AgcAction {
     let qq = iq.q as i64;
     let mag_sq = i * i + qq * qq;
     let ref_sq = REFERENCE_MAGNITUDE_I64 * REFERENCE_MAGNITUDE_I64;
-    if mag_sq.saturating_mul(LOW_DEN) < ref_sq.saturating_mul(LOW_NUM) {
-        return AgcAction::StepUp;
-    }
-    if mag_sq.saturating_mul(HIGH_DEN) > ref_sq.saturating_mul(HIGH_NUM) {
+    // Энергия включает DC/шум/гармоники: слабый фундаментал при большом
+    // остатке не является основанием поднимать gain до клиппинга.
+    let energy = stats.sq_sum as i64;
+    if mag_sq.saturating_mul(HIGH_DEN) > ref_sq.saturating_mul(HIGH_NUM)
+        || energy * HIGH_DEN > REFERENCE_MAGNITUDE_I64 * HIGH_NUM
+    {
         return AgcAction::StepDown;
+    }
+    if energy >= 0
+        && mag_sq.saturating_mul(LOW_DEN) < ref_sq.saturating_mul(LOW_NUM)
+        && energy * LOW_DEN < REFERENCE_MAGNITUDE_I64 * LOW_NUM
+    {
+        return AgcAction::StepUp;
     }
     AgcAction::Hold
 }
@@ -130,6 +139,41 @@ pub fn tick<G: GainControl>(state: &mut Agc, sample: &DemodulatedSample, pga: &m
     }
 
     (ca, cb)
+}
+
+/// Независимые gain для разностного входа и опоры. Качество/наличие опоры
+/// проверяет Readout; AGC сам по себе не подтверждает исправность датчика.
+pub fn tick_independent<G: GainControl>(
+    state: &mut Agc,
+    sample: &DemodulatedSample,
+    pga: &mut G,
+) -> (bool, bool) {
+    let a = independent_target(&mut state.lock_a, pga.gain_a(), decide(sample.a, sample.stats_a));
+    let b = independent_target(&mut state.lock_b, pga.gain_b(), decide(sample.b, sample.stats_b));
+    let changed = (a != pga.gain_a(), b != pga.gain_b());
+    if changed.0 {
+        pga.set_gain_a(a);
+    }
+    if changed.1 {
+        pga.set_gain_b(b);
+    }
+    changed
+}
+
+fn independent_target(lock: &mut u8, gain: PgaGain, action: AgcAction) -> PgaGain {
+    if *lock > 0 {
+        *lock -= 1;
+        return gain;
+    }
+    let target = match action {
+        AgcAction::Hold => gain,
+        AgcAction::StepUp => gain.step_up(),
+        AgcAction::StepDown => gain.step_down(),
+    };
+    if target != gain {
+        *lock = LOCKOUT_WINDOWS;
+    }
+    target
 }
 
 fn common_action(a: AgcAction, b: AgcAction) -> AgcAction {

@@ -237,7 +237,9 @@ mod arm {
         out
     }
 
-    /// Acknowledge DMA1 channel 2 flags. Returns (ready_block, transfer_error).
+    /// Returns (ready_block, discontinuity). Simultaneous HT/TC means a lost
+    /// deadline: neither half is guaranteed stable. Do not demodulate it or
+    /// append it to an older coherent window.
     pub fn ack_dma() -> (Option<ReadyBlock>, bool) {
         let dma = unsafe { &*DMA1::ptr() };
         let isr = dma.isr().read();
@@ -246,6 +248,9 @@ mod arm {
         let te = isr.teif(1).bit_is_set();
         dma.ifcr()
             .write(|w| w.ctcif(1).set_bit().cteif(1).set_bit().chtif(1).set_bit());
+        if te || (ht && tc) {
+            return (None, true);
+        }
         let ready = if tc {
             Some(ReadyBlock::Second)
         } else if ht {
