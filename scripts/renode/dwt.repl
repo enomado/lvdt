@@ -1,0 +1,20 @@
+// Reused from induction_heater/firmware/renode/dwt.repl (lathe tick_bench).
+// CYCCNT is executed instructions, NOT hardware cycles. Requires block size 1.
+semihosting: CPU.SemihostingHandler @ cpu
+console: UART.SemihostingUart @ semihosting
+dwt: Python.PythonPeripheral @ sysbus 0xE0001000
+    size: 0x1000
+    initable: true
+    script: '''
+if request.IsInit:
+    from Antmicro.Renode.Core import EmulationManager
+    dwt_cpu = [None]
+elif request.IsRead:
+    if dwt_cpu[0] is None:
+        machine = list(EmulationManager.Instance.CurrentEmulation.Machines)[0]
+        dwt_cpu[0] = list(machine.SystemBus.GetCPUs())[0]
+    if request.Offset == 4:
+        request.Value = dwt_cpu[0].ExecutedInstructions & 0xFFFFFFFF
+    else:
+        request.Value = 0
+'''

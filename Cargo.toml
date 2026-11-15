@@ -21,6 +21,9 @@ stm32g4xx-hal = { version = "0.1.0", features = ["stm32g474", "rt", "usb", "defm
 usb-device = "0.3"
 usbd-serial = "0.2.2"
 
+[dev-dependencies]
+cortex-m-semihosting = "0.5"
+
 [profile.dev]
 codegen-units = 1
 debug = 2

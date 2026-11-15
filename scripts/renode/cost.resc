@@ -1,0 +1,9 @@
+:name: lvdt_cost
+:description: LVDT computation instruction counts, without G474 peripherals
+mach create "lvdt_cost"
+machine LoadPlatformDescription @platforms/cpus/stm32f4.repl
+machine LoadPlatformDescription $dwt
+showAnalyzer sysbus.cpu.semihosting.console Antmicro.Renode.Analyzers.LoggingUartAnalyzer
+cpu IsSemihostingEnabled true
+cpu MaximumBlockSize 1
+sysbus LoadELF $bin
