@@ -3,36 +3,210 @@ import unittest
 from dataclasses import replace
 
 from midpoint_study import Circuit, solve
+from coupled_circuit import Inductance, Network, solve_network
+from linear_reference import reference
 
 
 class MidpointTests(unittest.TestCase):
+    def assert_phasor(self, actual, expected, equation_scale=1):
+        self.assertLessEqual(abs(actual-expected), 1e-12 * max(1, abs(expected), equation_scale))
+
+    def check_network(self, n, topology):
+        r = solve_network(n, topology)
+        ip, i1, i2 = r.currents_a
+        v1, v2 = r.secondary_v
+        # Reconstruct every winding voltage from the constitutive equations.
+        # KCL and load power are evaluated with external load currents.
+        z = n.winding_impedance()
+        voltages = tuple(sum(z[i][j]*r.currents_a[j] for j in range(3))
+                         for i in range(3))
+        # Constitutive terms can cancel in a rank-one ideal transformer. Use
+        # their magnitudes for the backward error, rather than the small net V.
+        scales = tuple(sum(abs(z[i][j]*r.currents_a[j]) for j in range(3))
+                       for i in range(3))
+        self.assert_phasor(n.drive_v_rms, voltages[0] + n.source_z_ohm*ip,
+                          scales[0] + abs(n.source_z_ohm*ip))
+        self.assert_phasor(v1, voltages[1], scales[1])
+        self.assert_phasor(v2, voltages[2], scales[2])
+        if topology == "separate":
+            for v, i, load in zip((v1, v2), (i1, i2), n.separate_loads_ohm):
+                residual = i if load is None else v if load == 0 else i + v/load
+                self.assert_phasor(residual, 0)
+            load_power = -v1*i1.conjugate() - v2*i2.conjugate()
+        else:
+            self.assert_phasor(v1, v2)
+            load = n.midpoint_load_ohm
+            residual = i1+i2 if load is None else v1 if load == 0 else i1+i2 + v1/load
+            self.assert_phasor(residual, 0)
+            load_power = -v1*(i1+i2).conjugate()
+        source_power = n.drive_v_rms*ip.conjugate()
+        copper = sum(resistance*abs(current)**2
+                     for resistance, current in zip(n.copper_ohm, r.currents_a))
+        energy = r.magnetic_energy_j(n.inductance)
+        self.assertGreaterEqual(energy, -1e-12)
+        self.assertGreaterEqual(load_power.real, -1e-12)
+        self.assertGreaterEqual(source_power.real, -1e-12)
+        self.assert_phasor(source_power, copper + n.source_z_ohm*abs(ip)**2 + load_power
+                           + 4j*math.pi*n.frequency_hz*energy)
+        return r
+
     def test_kirchhoff_and_power_balance(self):
         cases = 0
         for frequency in (1000, 2500, 20000):
             for polarity in (-1, 1):
                 for fraction in (-0.25, 0, 0.25):
                     for rin in (1000, 1e6):
-                        c = replace(Circuit(), frequency_hz=frequency, amplifier_input_ohm=rin)
-                        r = solve(c, fraction * c.gap_m, polarity)
-                        self.assertLess(abs(r.secondary_1_a + r.secondary_2_a + r.midpoint_v / rin), 1e-12)
-                        p1, p2 = c.permeances(fraction * c.gap_m)
-                        jw = 2j * math.pi * frequency
-                        np, ns = c.primary_turns_per_half, c.secondary_turns
-                        primary_voltage = (
-                            (c.source_ohm + c.primary_ohm + jw * (
-                                np**2 * (p1 + p2) + c.primary_leak_h)) * r.primary_a
-                            + jw * np * ns * (p1 * r.secondary_1_a + polarity * p2 * r.secondary_2_a))
-                        self.assertLess(abs(primary_voltage - c.drive_v_rms), 1e-12)
-                        for p, sign, current in ((p1, 1, r.secondary_1_a), (p2, polarity, r.secondary_2_a)):
-                            v = ((c.secondary_ohm + jw * (ns**2 * p + c.secondary_leak_h)) * current
-                                 + jw * sign * np * ns * p * r.primary_a)
-                            self.assertLess(abs(v - r.midpoint_v), 1e-12)
-                        copper = ((c.source_ohm + c.primary_ohm) * abs(r.primary_a)**2
-                                  + c.secondary_ohm * (abs(r.secondary_1_a)**2 + abs(r.secondary_2_a)**2))
-                        input_w = (c.drive_v_rms * r.primary_a.conjugate()).real
-                        self.assertAlmostEqual(input_w, copper + abs(r.midpoint_v)**2 / rin, delta=1e-12)
-                        cases += 1
-        self.assertEqual(cases, 36)
+                        for shared in (0, 0.2, 0.8):
+                            c = replace(Circuit(), frequency_hz=frequency,
+                                        amplifier_input_ohm=rin, separate_input_ohm=rin,
+                                        shared_permeance_fraction=shared,
+                                        source_reactance_ohm=3)
+                            n = c.network(fraction*c.gap_m, polarity)
+                            for topology in ("separate", "midpoint"):
+                                with self.subTest(f=frequency, sign=polarity, x=fraction,
+                                                  load=rin, shared=shared, topology=topology):
+                                    r = self.check_network(n, topology)
+                                    currents, voltages = reference(n, topology)
+                                    for actual, expected in zip(
+                                            (*r.currents_a, *r.secondary_v), (*currents, *voltages)):
+                                        self.assert_phasor(actual, expected)
+                                    cases += 1
+        self.assertEqual(cases, 216)
+
+    def test_arbitrary_full_matrix_asymmetric_losses_and_reactive_loads(self):
+        # Not generated by the geometry/path parameterization.
+        n = Network(Inductance(.02, .08, .06, .012, -.009, -.015),
+                    copper_ohm=(3, 7, 11), drive_v_rms=.7+.2j,
+                    source_z_ohm=4-2j, separate_loads_ohm=(120+30j, 70-40j),
+                    midpoint_load_ohm=50+20j)
+        for topology in ("separate", "midpoint"):
+            r = self.check_network(n, topology)
+            currents, voltages = reference(n, topology)
+            for actual, expected in zip((*r.currents_a, *r.secondary_v), (*currents, *voltages)):
+                self.assert_phasor(actual, expected)
+
+    def test_passivity_requires_full_matrix_not_only_pairwise_bounds(self):
+        # Every pair satisfies |M| < sqrt(Li Lj), but the 3x3 determinant is negative.
+        with self.assertRaises(ValueError):
+            Inductance(1, 1, 1, .9, .9, -.9)
+        for args in ((-1, 1, 1, 0, 0, 0), (0, 1, 1, .01, 0, 0),
+                     (1, 1, 1, 1.01, 0, 0), (1, 1, 1, 0, float("nan"), 0)):
+            with self.assertRaises(ValueError):
+                Inductance(*args)
+        # Rank-one ideal transformer and zero-inductance winding are passive.
+        for l in (Inductance(1, 4, 9, 2, -3, -6), Inductance(0, 1, 2, 0, 0, .5)):
+            n = Network(l, separate_loads_ohm=(10, 20), midpoint_load_ohm=30)
+            for topology in ("separate", "midpoint"):
+                self.check_network(n, topology)
+
+    def test_polarity_transforms_all_mutuals(self):
+        n = Circuit().network(10e-6, 1)
+        l = n.inductance
+        self.assertGreater(l.m12_h, 0)
+        reversed_l = l.oriented((1, 1, -1))
+        self.assertEqual(reversed_l.mp2_h, -l.mp2_h)
+        self.assertEqual(reversed_l.m12_h, -l.m12_h)
+        original = solve_network(n, "separate")
+        changed = solve_network(replace(n, inductance=reversed_l), "separate")
+        for a, b in zip(changed.currents_a, (original.currents_a[0],
+                                            original.currents_a[1], -original.currents_a[2])):
+            self.assert_phasor(a, b)
+        self.assert_phasor(changed.secondary_v[0], original.secondary_v[0])
+        self.assert_phasor(changed.secondary_v[1], -original.secondary_v[1])
+        for topology in ("separate", "midpoint"):
+            original = solve_network(n, topology)
+            changed = solve_network(replace(n, inductance=l.oriented((1, -1, -1))), topology)
+            self.assert_phasor(changed.currents_a[0], original.currents_a[0])
+            for a, b in zip(changed.secondary_v, original.secondary_v):
+                self.assert_phasor(a, -b)
+
+    def test_open_short_dc_and_zero_coupling_limits(self):
+        n = Circuit().network(10e-6, -1)
+        z = n.winding_impedance()
+        opened = replace(n, separate_loads_ohm=(None, None), midpoint_load_ohm=None)
+        r = self.check_network(opened, "separate")
+        ip = n.drive_v_rms / (z[0][0] + n.source_z_ohm)
+        self.assert_phasor(r.currents_a[0], ip)
+        self.assertEqual(r.currents_a[1:], (0j, 0j))
+        self.assert_phasor(r.secondary_v[0], z[1][0]*ip)
+        self.assert_phasor(r.secondary_v[1], z[2][0]*ip)
+        r = self.check_network(opened, "midpoint")
+        # Even with no amplifier load there is a closed secondary loop.
+        loop_z = z[1][1]+z[2][2]-2*z[1][2]
+        m_difference = z[0][1]-z[0][2]
+        ip = n.drive_v_rms / (z[0][0]+n.source_z_ohm - m_difference**2/loop_z)
+        self.assert_phasor(r.currents_a[0], ip)
+        self.assert_phasor(r.currents_a[1], -m_difference*ip/loop_z)
+        self.assertGreater(abs(r.currents_a[1]), 1e-3)
+        shorted = replace(n, separate_loads_ohm=(0, 0), midpoint_load_ohm=0)
+        a, b = (self.check_network(shorted, mode) for mode in ("separate", "midpoint"))
+        for i, j in zip(a.currents_a, b.currents_a):
+            self.assert_phasor(i, j)
+        for v in (*a.secondary_v, *b.secondary_v):
+            self.assert_phasor(v, 0)
+        for altered in (replace(n, frequency_hz=0),
+                        replace(n, inductance=Inductance(.02, .08, .06, 0, 0, .01)),
+                        replace(n, drive_v_rms=0)):
+            for topology in ("separate", "midpoint"):
+                r = self.check_network(altered, topology)
+                for value in (*r.currents_a[1:], *r.secondary_v):
+                    self.assert_phasor(value, 0)
+        # Ideal zero-loss loops can be nonunique: do not regularize silently.
+        with self.assertRaises(ValueError):
+            solve_network(Network(Inductance(0, 0, 0, 0, 0, 0), copper_ohm=(0, 0, 0),
+                                  source_z_ohm=0), "midpoint")
+
+    def test_finite_loads_converge_to_open_and_short_limits(self):
+        n = Circuit().network(10e-6, -1)
+        for topology in ("separate", "midpoint"):
+            for exact, near, less_near in ((None, 1e8, 1e6), (0, 1e-6, 1e-4)):
+                def at(load):
+                    return solve_network(replace(n, separate_loads_ohm=(load, load),
+                                                 midpoint_load_ohm=load), topology)
+                target = at(exact)
+                def error(load):
+                    r = at(load)
+                    return max(abs(a-b) for a, b in zip(
+                        (*r.currents_a, *r.secondary_v), (*target.currents_a, *target.secondary_v)))
+                self.assertLess(error(near), error(less_near)/90)
+
+    def test_original_independent_paths_remain_a_regression_case(self):
+        c = replace(Circuit(), shared_permeance_fraction=0)
+        r = solve(c, 10e-6, -1)
+        # Original scalar elimination, without any full-matrix solver/oracle.
+        p1, p2 = c.permeances(10e-6)
+        jw, np, ns = 2j*math.pi*c.frequency_hz, c.primary_turns_per_half, c.secondary_turns
+        zp = c.source_ohm+c.primary_ohm+jw*(np*np*(p1+p2)+c.primary_leak_h)
+        z1, z2 = (c.secondary_ohm+jw*(ns*ns*p+c.secondary_leak_h) for p in (p1, p2))
+        m1, m2 = jw*np*ns*p1, -jw*np*ns*p2
+        transfer = (m1/z1+m2/z2)/(1/z1+1/z2+1/c.amplifier_input_ohm)
+        ip = c.drive_v_rms/(zp+m1*(transfer-m1)/z1+m2*(transfer-m2)/z2)
+        self.assert_phasor(r.primary_a, ip)
+        self.assert_phasor(r.midpoint_v, transfer*ip)
+        self.assertEqual(c.network(10e-6, -1).inductance.m12_h, 0)
+
+    def test_source_impedance_and_finite_separate_loads_change_primary(self):
+        n = replace(Circuit().network(10e-6, -1), separate_loads_ohm=(100, 180))
+        loaded = self.check_network(n, "separate")
+        opened = solve_network(replace(n, separate_loads_ohm=(None, None)), "separate")
+        self.assertGreater(abs(loaded.currents_a[0]-opened.currents_a[0]), 1e-3)
+        for topology in ("separate", "midpoint"):
+            a = self.check_network(n, topology)
+            b = self.check_network(replace(n, source_z_ohm=30+20j), topology)
+            self.assertGreater(abs(a.currents_a[0]-b.currents_a[0]), 1e-3)
+
+    def test_network_rejects_invalid_boundaries(self):
+        n = Circuit().network(0, -1)
+        for change in ({"frequency_hz": -1}, {"source_z_ohm": -1j+float("nan")},
+                       {"source_z_ohm": -1}, {"midpoint_load_ohm": -1},
+                       {"separate_loads_ohm": (1, -2)}, {"copper_ohm": (1, -1, 2)},
+                       {"drive_v_rms": float("inf")}, {"separate_loads_ohm": (1,)}):
+            with self.assertRaises(ValueError):
+                replace(n, **change)
+        with self.assertRaises(ValueError):
+            solve_network(n, "invented")
+        with self.assertRaises(ValueError):
+            n.inductance.oriented((1, 0, 1))
 
     def test_opposing_connection_has_null_and_signed_mirror_response(self):
         c = Circuit()
