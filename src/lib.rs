@@ -11,6 +11,7 @@ pub mod display;
 pub mod excitation;
 pub mod iq;
 pub mod lut;
+pub mod measurement;
 pub mod pga;
 pub mod sampling;
 pub mod usb_cdc;

@@ -25,6 +25,26 @@ use lvdt::lut::{
     ADC_MID_SCALE,
     LUT_LEN,
 };
+use lvdt::measurement::{
+    AmplifiedMidpoint,
+    DiagnosticEvidence,
+    ElectricalReading,
+    ExcitationEvidence,
+    InputCalibration,
+    InputChannel,
+    MeasuredWindow,
+    MidpointInputs,
+    MidpointNormalization,
+    MidpointResponse,
+    PeakVolts,
+    Polarity,
+    Readout,
+    RmsVolts,
+    SensorIntegrity,
+    SeparateSecondaries,
+    SignalLimits,
+    VoltsPerAdcCount,
+};
 use lvdt::pga::PgaGain;
 
 #[derive(Clone, Copy)]
@@ -33,10 +53,18 @@ struct Millivolts(f64);
 #[derive(Clone, Copy)]
 struct Micrometers(f64);
 
-struct Midpoint {
-    x:    Micrometers,
+#[derive(Clone, Copy)]
+struct RmsPhasor {
     real: Millivolts,
     imag: Millivolts,
+}
+
+struct Midpoint {
+    x:          Micrometers,
+    real:       Millivolts,
+    imag:       Millivolts,
+    separate_a: RmsPhasor,
+    separate_b: RmsPhasor,
 }
 
 fn study() -> Vec<Midpoint> {
@@ -62,9 +90,17 @@ fn study() -> Vec<Midpoint> {
         let fields: Vec<_> = line.split(',').collect();
         if fields[column("polarity")] == "-1" {
             samples.push(Midpoint {
-                x:    Micrometers(fields[column("x_um")].parse().unwrap()),
-                real: Millivolts(fields[column("midpoint_real_mv")].parse().unwrap()),
-                imag: Millivolts(fields[column("midpoint_imag_mv")].parse().unwrap()),
+                x:          Micrometers(fields[column("x_um")].parse().unwrap()),
+                real:       Millivolts(fields[column("midpoint_real_mv")].parse().unwrap()),
+                imag:       Millivolts(fields[column("midpoint_imag_mv")].parse().unwrap()),
+                separate_a: RmsPhasor {
+                    real: Millivolts(fields[column("separate_1_real_mv")].parse().unwrap()),
+                    imag: Millivolts(fields[column("separate_1_imag_mv")].parse().unwrap()),
+                },
+                separate_b: RmsPhasor {
+                    real: Millivolts(fields[column("separate_2_real_mv")].parse().unwrap()),
+                    imag: Millivolts(fields[column("separate_2_imag_mv")].parse().unwrap()),
+                },
             });
         }
     }
@@ -74,16 +110,34 @@ fn study() -> Vec<Midpoint> {
 }
 
 fn adc(sample: &Midpoint) -> DemodulatedSample {
+    adc_phasors(
+        RmsPhasor {
+            real: sample.real,
+            imag: sample.imag,
+        },
+        RmsPhasor {
+            real: Millivolts(100.0),
+            imag: Millivolts(0.0),
+        },
+        PgaGain::X16,
+        PgaGain::X2,
+    )
+}
+
+fn adc_phasors(a: RmsPhasor, b: RmsPhasor, gain_a: PgaGain, gain_b: PgaGain) -> DemodulatedSample {
     let mut block = [0; LUT_LEN];
     for (k, pair) in block.iter_mut().enumerate() {
         let angle = std::f64::consts::TAU * k as f64 / LUT_LEN as f64;
-        // Ideal AC front end: bias 1.65 V, gain 16 on M-R, gain 2 on a
-        // 0.1 V RMS source monitor; actual board bias/headroom is unverified.
-        let a_v = std::f64::consts::SQRT_2
-            * PgaGain::X16.as_num() as f64
-            * (sample.real.0 * angle.sin() + sample.imag.0 * angle.cos())
-            / 1000.0;
-        let b_v = std::f64::consts::SQRT_2 * PgaGain::X2.as_num() as f64 * 0.1 * angle.sin();
+        // Ideal AC front end, biased at 1.65 V. Inputs are the solved loaded
+        // circuit voltages, never open-circuit sources substituted for a loop.
+        let volts = |phasor: RmsPhasor, gain: PgaGain| {
+            std::f64::consts::SQRT_2
+                * gain.as_num() as f64
+                * (phasor.real.0 * angle.sin() + phasor.imag.0 * angle.cos())
+                / 1000.0
+        };
+        let a_v = volts(a, gain_a);
+        let b_v = volts(b, gain_b);
         let quantise = |v: f64| {
             let code = ADC_MID_SCALE + (v * 2048.0 / 1.65).round() as i32;
             assert!((3..4093).contains(&code), "test must not hide ADC clipping");
@@ -156,4 +210,114 @@ fn valid_midpoint_null_is_rejected_by_current_individual_winding_quality() {
     assert_eq!(centre.a.magnitude(), 0.0);
     assert!(channel_quality(centre.a, centre.stats_a).low_signal);
     assert!(channel_quality(centre.b, centre.stats_b).ok());
+}
+
+#[test]
+fn coupled_midpoint_has_signed_calibrated_electrical_readout_including_null() {
+    let samples = study();
+    let positive = samples.iter().find(|sample| sample.x.0 == 10.0).unwrap();
+    let window = |sample| {
+        MeasuredWindow {
+            sample: adc(sample),
+            gain_a: PgaGain::X16,
+            gain_b: PgaGain::X2,
+        }
+    };
+    let input =
+        |channel| InputCalibration::new(channel, VoltsPerAdcCount(1.65 / 2048.0), Polarity::Normal).unwrap();
+    let evidence = DiagnosticEvidence {
+        excitation: ExcitationEvidence::Unverified,
+        sensor:     SensorIntegrity::Unverified,
+    };
+    let inputs = MidpointInputs::new(
+        input(InputChannel::A),
+        input(InputChannel::B),
+        RmsVolts(0.0002),
+        SignalLimits::new(PeakVolts(0.05), RmsVolts(0.0002)).unwrap(),
+    )
+    .unwrap();
+    let phase = inputs
+        .calibrate_phase(&window(positive), PeakVolts(0.001), evidence)
+        .unwrap();
+    let config = Readout::Midpoint(AmplifiedMidpoint::new(
+        inputs,
+        phase,
+        Polarity::Normal,
+        MidpointNormalization::ReferencePeakRatio,
+    ));
+    let positive_norm = positive.real.0.hypot(positive.imag.0);
+    for sample in &samples {
+        let reading = config.measure(&window(sample), evidence).unwrap();
+        assert_eq!(reading.evidence.excitation, ExcitationEvidence::Present);
+        // Neither the model nor a reference monitor measures sensor continuity.
+        assert!(!reading.is_verified());
+        let ElectricalReading::Midpoint(value) = reading.electrical else {
+            panic!("midpoint")
+        };
+        let MidpointResponse::ReferencePeakRatio(value) = value.response else {
+            panic!("ratio")
+        };
+        // Independent phasor oracle at the modeled terminals: signed RMS
+        // projection / drive RMS. Peak/RMS factors cancel in this ratio.
+        let expected_i = (sample.real.0 * positive.real.0 + sample.imag.0 * positive.imag.0)
+            / positive_norm
+            / 1000.0
+            / 0.1;
+        let expected_q = (sample.imag.0 * positive.real.0 - sample.real.0 * positive.imag.0)
+            / positive_norm
+            / 1000.0
+            / 0.1;
+        assert!((value.in_phase.0 as f64 - expected_i).abs() < 0.00015);
+        assert!((value.quadrature.0 as f64 - expected_q).abs() < 0.00015);
+        if sample.x.0 == 0.0 {
+            assert_eq!(value.in_phase.0, 0.0);
+            assert_eq!(value.quadrature.0, 0.0);
+        } else {
+            assert_eq!(value.in_phase.0.is_sign_positive(), sample.x.0.is_sign_positive());
+        }
+    }
+}
+
+#[test]
+fn coupled_separate_secondaries_keep_loaded_magnitude_ratio() {
+    let input =
+        |channel| InputCalibration::new(channel, VoltsPerAdcCount(1.65 / 2048.0), Polarity::Normal).unwrap();
+    let limits = SignalLimits::new(PeakVolts(0.05), RmsVolts(0.0002)).unwrap();
+    let config = Readout::Separate(
+        SeparateSecondaries::new(
+            input(InputChannel::A),
+            input(InputChannel::B),
+            limits,
+            limits,
+            Polarity::Normal,
+        )
+        .unwrap(),
+    );
+    for sample in study() {
+        let gain_a = PgaGain::X2;
+        let gain_b = PgaGain::X4;
+        let window = MeasuredWindow {
+            sample: adc_phasors(sample.separate_a, sample.separate_b, gain_a, gain_b),
+            gain_a,
+            gain_b,
+        };
+        let reading = config
+            .measure(
+                &window,
+                DiagnosticEvidence {
+                    excitation: ExcitationEvidence::Unverified,
+                    sensor:     SensorIntegrity::Unverified,
+                },
+            )
+            .unwrap();
+        assert!(!reading.is_verified());
+        let ElectricalReading::Separate(value) = reading.electrical else {
+            panic!("separate")
+        };
+        let a = sample.separate_a.real.0.hypot(sample.separate_a.imag.0);
+        let b = sample.separate_b.real.0.hypot(sample.separate_b.imag.0);
+        assert!((value.difference_over_sum.0 as f64 - (b - a) / (b + a)).abs() < 0.00015);
+        assert!((value.first_peak.0 as f64 - std::f64::consts::SQRT_2 * a / 1000.0).abs() < 0.0001);
+        assert!((value.second_peak.0 as f64 - std::f64::consts::SQRT_2 * b / 1000.0).abs() < 0.0001);
+    }
 }
