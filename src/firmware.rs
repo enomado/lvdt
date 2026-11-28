@@ -106,6 +106,9 @@ pub struct ReadoutFrame {
     pub reading: Result<Measurement, ReadoutError>,
 }
 
+/// 64 coherent DMA periods (25.6 ms at 2.5 kHz excitation).
+pub const SMOOTHING_BLOCKS: u32 = 64;
+
 /// Two blocks cover the half-buffer already in flight when PGA is written and
 /// a possibly pending completed half. This assumes interrupts serviced within
 /// one DMA period; sampling rejects a missed half or transfer error.
@@ -260,12 +263,12 @@ impl Firmware {
         };
         let evidence = self.evidence.take().expect("nonempty window has evidence");
         let frame = self.measure_window(window, evidence);
-        let changed = match self.mode {
-            ReadoutMode::Separate => agc::tick(&mut self.agc, &window.sample, pga),
-            ReadoutMode::Midpoint if self.midpoint.is_some() => {
+        let changed = match (self.mode, pga.allows_automatic_gain()) {
+            (ReadoutMode::Separate, true) => agc::tick(&mut self.agc, &window.sample, pga),
+            (ReadoutMode::Midpoint, true) if self.midpoint.is_some() => {
                 agc::tick_independent(&mut self.agc, &window.sample, pga)
             }
-            ReadoutMode::Midpoint => (false, false),
+            _ => (false, false),
         };
         if changed.0 || changed.1 {
             self.invalidate();

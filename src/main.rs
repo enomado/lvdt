@@ -35,6 +35,7 @@ mod app {
         Firmware,
         ReadoutFrame,
         ReadoutMode,
+        SMOOTHING_BLOCKS,
     };
     use lvdt::measurement::{
         DiagnosticEvidence,
@@ -76,11 +77,6 @@ mod app {
     use stm32g4xx_hal::rcc::Rcc;
 
     use crate::Mono;
-
-    /// Окно когерентного усреднения I/Q в DMA‑блоках. При 2.5 кГц блоков 64
-    /// блока = 25.6 мс. Полоса детектора сужается в √N раз → шум ‑18 dB
-    /// относительно одиночного блока. Экран читает `latest` каждые 50 мс.
-    const SMOOTHING_BLOCKS: u32 = 64;
 
     const OLED_POWER_SETTLE_MS: u32 = 100;
     const OLED_FRAME_INTERVAL_MS: u32 = 50;
@@ -394,6 +390,9 @@ mod app {
 }
 
 #[cfg(not(target_arch = "arm"))]
-fn main() {
-    println!("lvdt firmware crate: run `cargo test --target x86_64-unknown-linux-gnu` for host checks");
+mod adc_replay;
+
+#[cfg(not(target_arch = "arm"))]
+fn main() -> std::process::ExitCode {
+    adc_replay::main()
 }

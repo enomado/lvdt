@@ -91,6 +91,12 @@ impl Agc {
 }
 
 pub trait GainControl {
+    /// Whether AGC may write new gains. A recording supplies acquisition gains
+    /// with its samples, so the readout must leave those gains fixed.
+    fn allows_automatic_gain(&self) -> bool {
+        true
+    }
+
     fn gain_a(&self) -> PgaGain;
     fn gain_b(&self) -> PgaGain;
     fn set_gain_a(&mut self, gain: PgaGain);
