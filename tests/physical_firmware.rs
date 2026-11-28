@@ -16,8 +16,10 @@ use lvdt::firmware::{
     ReadoutError,
     ReadoutFrame,
     ReadoutMode,
+    SMOOTHING_BLOCKS,
 };
 use lvdt::iq::{
+    DemodulatedSample,
     demodulate_block,
     pack_dual_adc,
 };
@@ -46,6 +48,10 @@ use lvdt::measurement::{
     VoltsPerAdcCount,
 };
 use lvdt::pga::PgaGain;
+use lvdt::sampling::{
+    AdcSampleBuffer,
+    DmaEvent,
+};
 
 const UNKNOWN: DiagnosticEvidence = DiagnosticEvidence {
     excitation: ExcitationEvidence::Unverified,
@@ -122,7 +128,7 @@ fn study() -> &'static Study {
                 _ => panic!("unknown fixture record"),
             }
         }
-        assert_eq!(result.cases.len(), 29);
+        assert_eq!(result.cases.len(), 31);
         assert_eq!(result.loss.len(), 66 * LUT_LEN);
         for case in &result.cases {
             assert_eq!(case.samples.len(), LUT_LEN);
@@ -153,7 +159,7 @@ impl GainControl for Pga {
 }
 
 fn firmware(case: &Case, residual: f32, normalization: MidpointNormalization) -> Firmware {
-    firmware_with_blocks(case, residual, normalization, 64)
+    firmware_with_blocks(case, residual, normalization, SMOOTHING_BLOCKS)
 }
 
 fn firmware_with_blocks(
@@ -201,7 +207,18 @@ fn adc(
     sequence: u32,
     noise: f64,
     dc: f64,
-) -> lvdt::iq::DemodulatedSample {
+) -> DemodulatedSample {
+    demodulate_block(&adc_words(pga, fixed, values, sequence, noise, dc), sequence)
+}
+
+fn adc_words(
+    pga: &Pga,
+    fixed: [f64; 2],
+    values: &[[f64; 2]],
+    sequence: u32,
+    noise: f64,
+    dc: f64,
+) -> AdcSampleBuffer {
     let mut packed = [0; LUT_LEN];
     for (k, pair) in packed.iter_mut().enumerate() {
         let code = |channel: usize, gain: PgaGain| {
@@ -217,7 +234,7 @@ fn adc(
         };
         *pair = pack_dual_adc(code(0, pga.0), code(1, pga.1));
     }
-    demodulate_block(&packed, sequence)
+    packed
 }
 
 fn reading(frame: &ReadoutFrame) -> [f64; 2] {
@@ -372,7 +389,10 @@ fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergenc
             }
         }
     }
-    eprintln!("29 coupled-waveform scenarios: max firmware/oracle ratio error {maximum_error:.8e}");
+    eprintln!(
+        "{} coupled-waveform scenarios: max firmware/oracle ratio error {maximum_error:.8e}",
+        study().cases.len()
+    );
     // Physical symmetry/sign invariants are independent of any demodulator.
     assert!(case("midpoint_-10").expected[0] < 0.);
     assert!(case("midpoint_10").expected[0] > 0.);
@@ -384,6 +404,85 @@ fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergenc
         let base = case(&format!("{mode}_10")).expected[0];
         assert!((case(&format!("{mode}_drift")).expected[0] - base).abs() < 0.00001);
         assert!((case(&format!("{mode}_load")).expected[0] - base).abs() > 0.001);
+    }
+}
+
+#[test]
+fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
+    use PgaGain::{
+        X2,
+        X4,
+        X8,
+    };
+
+    // Contract of the acquisition path: 2 startup/transition blocks and a
+    // full 64-period window. Keep expected publication boundaries independent.
+    const FIRST_FRAME: u32 = 66;
+    const GAIN_CHANGE: u32 = 130;
+    const FRESH_FRAME: u32 = 196;
+    for (topology, before, after, first_sign) in [
+        ("separate", (X4, X4), (X2, X2), 1.),
+        ("midpoint", (X8, X4), (X4, X4), -1.),
+    ] {
+        let initial = case(&format!("{topology}_-10"));
+        let moved = case(&format!("{topology}_step"));
+        assert_eq!(initial.fixed, moved.fixed);
+        assert_eq!(initial.phase, moved.phase);
+        let mut firmware = firmware(initial, 0.04, MidpointNormalization::ReferencePeakRatio);
+        let mut pga = Pga(before.0, before.1);
+
+        for block in 1..=FRESH_FRAME {
+            // One uninterrupted acquisition. The sensor is at rest on each
+            // plateau, with a pre-settled, phase-aligned waveform on the first
+            // period of the new position and excitation.
+            let stimulus = if block <= FIRST_FRAME { initial } else { moved };
+            // Stress both PGA settling blocks with a known offset that rails
+            // A. The gain multipliers are already those written by AGC.
+            let dc = if (GAIN_CHANGE + 1..=GAIN_CHANGE + 2).contains(&block) {
+                1.
+            } else {
+                0.
+            };
+            let acquired = (pga.gain_a(), pga.gain_b());
+            assert_eq!(acquired, if block <= GAIN_CHANGE { before } else { after });
+            let words = adc_words(&pga, stimulus.fixed, &stimulus.samples, block, 0., dc);
+            if dc != 0. {
+                assert!(demodulate_block(&words, block).stats_a.sat_count > 0);
+            }
+            let event = firmware.push_dma(DmaEvent::Ready(&words), &mut pga, initial.mode, UNKNOWN);
+            let next = (pga.gain_a(), pga.gain_b());
+            assert_eq!(next, if block < GAIN_CHANGE { before } else { after });
+
+            if !matches!(block, FIRST_FRAME | GAIN_CHANGE | FRESH_FRAME) {
+                assert!(
+                    matches!(event, DmaEvent::Idle),
+                    "{topology} block {block}: {event:?}"
+                );
+                continue;
+            }
+            let DmaEvent::Ready(frame) = event else {
+                panic!("{topology} block {block}: expected a fresh frame, got {event:?}");
+            };
+            assert_eq!(frame.mode, initial.mode);
+            assert_eq!((frame.window.gain_a, frame.window.gain_b), acquired);
+            // Each accepted window repeats one waveform at one gain pair.
+            // Its integer I/Q and statistics must exactly match one clean
+            // ADC period; the two rail blocks must leave no trace.
+            assert_eq!(frame.window.sample, demodulate_block(&words, block));
+            let actual = reading(&frame);
+            let sign = if block == FIRST_FRAME {
+                first_sign
+            } else {
+                -first_sign
+            };
+            assert_eq!(actual[0].signum(), sign);
+            assert!(
+                (actual[0] - stimulus.expected[0]).hypot(actual[1] - stimulus.expected[1]) < 0.00035,
+                "{topology} block {block}: {actual:?} != {:?}",
+                stimulus.expected
+            );
+            eprintln!("{topology} block {block}: {acquired:?} -> {next:?}, reading {actual:?}");
+        }
     }
 }
 

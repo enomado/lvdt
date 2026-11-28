@@ -119,6 +119,9 @@ def cases():
         for x in (-30, -10, 0, 10, 30):
             yield Case(f"{topology}_{x}", topology, x)
         yield Case(f"{topology}_drift", topology, drive_rms=.2, shift=37)
+        # Second plateau for the multi-window run, after {topology}_-10.
+        # Position and drive are assumed settled before its first ADC period.
+        yield Case(f"{topology}_step", topology, x_um=17, drive_rms=.15)
         yield Case(f"{topology}_load", topology, load_ohm=20)
         yield Case(f"{topology}_agree", topology, polarity=1, x_um=0)
         yield Case(f"{topology}_reverse", topology, reverse=True)
