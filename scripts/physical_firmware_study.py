@@ -3,8 +3,8 @@
 
 No board parameters: the ideal monitor observes the Thevenin source voltage,
 not a DAC command. Fixed gains/dividers are declared in each case. A settled
-period may be replayed because its complete magnetic state is periodic; loss
-of drive is instead integrated continuously from that state.
+period may be replayed because its complete magnetic state is periodic.
+Amplitude steps and loss of drive are integrated from that state.
 """
 
 import cmath
@@ -89,10 +89,31 @@ def sampled(case):
         # Endpoint integrator -> samples at k*T/128. Integer rotation applies
         # to the WHOLE waveform, including harmonics, not just its phasor.
         step = period.samples[((k+case.shift)*stride-1) % case.steps]
-        a = 0. if case.open_lead else step.secondary_v[0]
-        b = step.secondary_v[1] if case.topology == "separate" else step.drive_v
-        values.append((b, a) if case.swap else (a, b))
+        values.append(adc_inputs(case, step))
     return values
+
+
+def adc_inputs(case, step):
+    a = 0. if case.open_lead else step.secondary_v[0]
+    b = step.secondary_v[1] if case.topology == "separate" else step.drive_v
+    return (b, a) if case.swap else (a, b)
+
+
+def excitation_transition(case, new_drive_rms):
+    """Step the envelope at a period boundary, with the same phase and model."""
+    model, before = solve(case)
+    cycles = []
+    periodic_response(model, case.topology, FREQUENCY_HZ, new_drive_rms, case.steps,
+                      initial_state=before.samples[-1].state, on_cycle=cycles.append)
+    return before, tuple(cycles)
+
+
+def transition_adc_period(case, cycle):
+    # First ADC conversion is one sample interval after the boundary. Use the
+    # same clock phase before and after the step, including the last endpoint.
+    stride, remainder = divmod(len(cycle), ADC_SAMPLES)
+    assert stride > 0 and remainder == 0
+    return [adc_inputs(case, step) for step in cycle[stride-1::stride]]
 
 
 def fundamental(values):
@@ -133,6 +154,23 @@ def cases():
     yield Case("midpoint_open", open_lead=True)
 
 
+def emit_excitation_steps(writer):
+    for topology, fixed in (("separate", (.28, .28)), ("midpoint", (5.8, .42))):
+        # Match both ADC paths to the AGC range at an initial x4. The source
+        # monitor is ideal and the fixed front-end scales are synthetic.
+        case = Case("drive_step", topology, nonlinear=True, steps=256)
+        before, cycles = excitation_transition(case, .2)
+        initial = transition_adc_period(case, before.samples)
+        phase = cmath.phase(fundamental(v[0] for v in initial) /
+                            fundamental(v[1] for v in initial))
+        periods = [initial, *(transition_adc_period(case, cycle) for cycle in cycles)]
+        settled, _, _ = oracle(case, periods[-1], phase)
+        writer.writerow(("drive_step", topology, phase, *fixed, settled.real, settled.imag))
+        for period in periods:
+            writer.writerow(("period",))
+            writer.writerows(("sample", a, b) for a, b in period)
+
+
 def emit(writer):
     for case in cases():
         # One off-null phase for the declared topology/material/amplitude;
@@ -149,6 +187,7 @@ def emit(writer):
         writer.writerow(("case", case.name, case.topology, int(case.swap), phase,
                          *case.fixed_gains, expected.real, expected.imag, peak_a, peak_b))
         writer.writerows(("sample", a, b) for a, b in values)
+    emit_excitation_steps(writer)
     # Source loss, integrated without resetting currents, flux or pinning.
     case = Case("loss", drive_rms=5, nonlinear=True)
     model, period = solve(case)

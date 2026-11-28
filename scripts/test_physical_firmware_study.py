@@ -5,10 +5,38 @@ import unittest
 
 from linear_reference import reference
 from midpoint_study import Circuit
-from physical_firmware_study import Case, FREQUENCY_HZ, fundamental, sampled, solve
+from physical_firmware_study import (
+    Case, FREQUENCY_HZ, excitation_transition, fundamental, sampled, solve,
+    transition_adc_period,
+)
 
 
 class PhysicalFirmwareTests(unittest.TestCase):
+    def test_drive_step_retains_state_and_settles(self):
+        for topology in ("separate", "midpoint"):
+            with self.subTest(topology=topology):
+                case = Case("drive_step", topology, nonlinear=True, steps=256)
+                model, _ = solve(case)
+                before, cycles = excitation_transition(case, .2)
+                old = before.samples[-1].state
+                dt = 1/FREQUENCY_HZ/case.steps
+                drive = math.sqrt(2)*.2*math.cos(math.tau/case.steps)
+                # The first new step starts from all fields of the old endpoint.
+                first = cycles[0][0]
+                self.assertEqual(first, model.step(old, dt, drive, topology))
+                self.assertGreater(sum(s.hysteresis_loss_j for s in cycles[0]), 0)
+                self.assertGreater(sum(s.viscous_loss_j for s in cycles[0]), 0)
+                self.assertLess(abs(first.balance_error_j), 1e-12)
+                for n, cycle in enumerate(cycles, 1):
+                    self.assertAlmostEqual(cycle[-1].state.time_s, old.time_s+n/FREQUENCY_HZ,
+                                           delta=1e-12)
+
+                transient = transition_adc_period(case, cycles[0])
+                settled = transition_adc_period(case, cycles[-1])
+                previous = transition_adc_period(case, cycles[-2])
+                self.assertGreater(max(abs(a[0]-b[0]) for a, b in zip(transient, settled)), .005)
+                self.assertLess(max(abs(a[0]-b[0]) for a, b in zip(previous, settled)), 1e-7)
+
     def test_small_signal_waveform_against_independent_linear_circuit(self):
         errors = []
         for topology in ("separate", "midpoint"):

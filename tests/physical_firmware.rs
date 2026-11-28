@@ -29,6 +29,7 @@ use lvdt::iq::{
 };
 use lvdt::lut::{
     ADC_MID_SCALE,
+    IQ_AMPLITUDE,
     LUT_LEN,
 };
 use lvdt::measurement::{
@@ -64,20 +65,31 @@ const UNKNOWN: DiagnosticEvidence = DiagnosticEvidence {
     sensor:     SensorIntegrity::Unverified,
 };
 
+struct ReadoutSetup {
+    mode:  ReadoutMode,
+    swap:  bool,
+    phase: f32,
+    fixed: [f64; 2],
+}
+
 struct Case {
     name:     String,
-    mode:     ReadoutMode,
-    swap:     bool,
-    phase:    f32,
-    fixed:    [f64; 2],
+    setup:    ReadoutSetup,
     expected: [f64; 2],
     peaks:    [f64; 2],
     samples:  Vec<[f64; 2]>,
 }
 
+struct DriveStep {
+    setup:   ReadoutSetup,
+    settled: [f64; 2],
+    periods: Vec<Vec<[f64; 2]>>,
+}
+
 struct Study {
-    cases: Vec<Case>,
-    loss:  Vec<[f64; 2]>,
+    cases:       Vec<Case>,
+    drive_steps: Vec<DriveStep>,
+    loss:        Vec<[f64; 2]>,
 }
 
 fn study() -> &'static Study {
@@ -97,39 +109,57 @@ fn study() -> &'static Study {
             String::from_utf8_lossy(&output.stderr)
         );
         let mut result = Study {
-            cases: Vec::new(),
-            loss:  Vec::new(),
+            cases:       Vec::new(),
+            drive_steps: Vec::new(),
+            loss:        Vec::new(),
         };
         let mut loss = false;
         for line in String::from_utf8(output.stdout).unwrap().lines() {
             let f: Vec<_> = line.split(',').collect();
             let number = |k: usize| f[k].parse::<f64>().unwrap();
+            let mode = |k: usize| {
+                match f[k] {
+                    "separate" => ReadoutMode::Separate,
+                    "midpoint" => ReadoutMode::Midpoint,
+                    value => panic!("unknown topology: {value}"),
+                }
+            };
             match f[0] {
                 "case" => {
                     result.cases.push(Case {
                         name:     f[1].into(),
-                        mode:     if f[2] == "separate" {
-                            ReadoutMode::Separate
-                        } else {
-                            ReadoutMode::Midpoint
+                        setup:    ReadoutSetup {
+                            mode:  mode(2),
+                            swap:  f[3] == "1",
+                            phase: number(4) as f32,
+                            fixed: [number(5), number(6)],
                         },
-                        swap:     f[3] == "1",
-                        phase:    number(4) as f32,
-                        fixed:    [number(5), number(6)],
                         expected: [number(7), number(8)],
                         peaks:    [number(9), number(10)],
                         samples:  Vec::new(),
                     })
                 }
+                "drive_step" => {
+                    result.drive_steps.push(DriveStep {
+                        setup:   ReadoutSetup {
+                            mode:  mode(1),
+                            swap:  false,
+                            phase: number(2) as f32,
+                            fixed: [number(3), number(4)],
+                        },
+                        settled: [number(5), number(6)],
+                        periods: Vec::new(),
+                    })
+                }
+                "period" => result.drive_steps.last_mut().unwrap().periods.push(Vec::new()),
                 "loss" => loss = true,
                 "sample" if loss => result.loss.push([number(1), number(2)]),
                 "sample" => {
-                    result
-                        .cases
-                        .last_mut()
-                        .unwrap()
-                        .samples
-                        .push([number(1), number(2)])
+                    let samples = match result.drive_steps.last_mut() {
+                        Some(step) => step.periods.last_mut().unwrap(),
+                        None => &mut result.cases.last_mut().unwrap().samples,
+                    };
+                    samples.push([number(1), number(2)]);
                 }
                 _ => panic!("unknown fixture record"),
             }
@@ -138,6 +168,11 @@ fn study() -> &'static Study {
         assert_eq!(result.loss.len(), 66 * LUT_LEN);
         for case in &result.cases {
             assert_eq!(case.samples.len(), LUT_LEN);
+        }
+        assert_eq!(result.drive_steps.len(), 2);
+        for step in &result.drive_steps {
+            assert!(step.periods.len() >= 3);
+            assert!(step.periods.iter().all(|period| period.len() == LUT_LEN));
         }
         result
     })
@@ -165,11 +200,11 @@ impl GainControl for Pga {
 }
 
 fn firmware(case: &Case, residual: f32, normalization: MidpointNormalization) -> Firmware {
-    firmware_with_blocks(case, residual, normalization, SMOOTHING_BLOCKS)
+    firmware_with_blocks(&case.setup, residual, normalization, SMOOTHING_BLOCKS)
 }
 
 fn firmware_with_blocks(
-    case: &Case,
+    setup: &ReadoutSetup,
     residual: f32,
     normalization: MidpointNormalization,
     blocks: u32,
@@ -178,12 +213,12 @@ fn firmware_with_blocks(
     let input = |k: usize| {
         InputCalibration::new(
             channel(k),
-            VoltsPerAdcCount((3.3 / 4096. / case.fixed[k]) as f32),
+            VoltsPerAdcCount((3.3 / 4096. / setup.fixed[k]) as f32),
             Polarity::Normal,
         )
         .unwrap()
     };
-    let (s, r) = if case.swap { (1, 0) } else { (0, 1) };
+    let (s, r) = if setup.swap { (1, 0) } else { (0, 1) };
     let inputs = MidpointInputs::new(
         input(s),
         input(r),
@@ -196,11 +231,11 @@ fn firmware_with_blocks(
     // acquired pair is calibrated. The production None profile stays untouched.
     for a in PgaGain::ALL {
         for b in PgaGain::ALL {
-            profile.set_phase(a, b, PhaseCalibration::new(Radians(case.phase)).unwrap());
+            profile.set_phase(a, b, PhaseCalibration::new(Radians(setup.phase)).unwrap());
         }
     }
     let mut firmware = Firmware::new(blocks, Some(profile));
-    firmware.select_mode(case.mode);
+    firmware.select_mode(setup.mode);
     firmware
 }
 
@@ -283,7 +318,7 @@ fn run(case: &Case, start: PgaGain, noise: f64, dc: f64, normalization: Midpoint
     for sequence in 0..1024 {
         let old = (pga.0, pga.1);
         if let Some(frame) = firmware.push(
-            adc(&pga, case.fixed, &case.samples, sequence, noise, dc),
+            adc(&pga, case.setup.fixed, &case.samples, sequence, noise, dc),
             &mut pga,
             UNKNOWN,
         ) {
@@ -359,8 +394,8 @@ fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergenc
                 // Firmware's common nominal scale is intentional; cancel the
                 // test's common divider when comparing terminal peak volts.
                 (
-                    v.first_peak.0 as f64 / case.fixed[0],
-                    v.second_peak.0 as f64 / case.fixed[1],
+                    v.first_peak.0 as f64 / case.setup.fixed[0],
+                    v.second_peak.0 as f64 / case.setup.fixed[1],
                 )
             }
             ElectricalReading::Midpoint(v) => {
@@ -381,11 +416,11 @@ fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergenc
             } else {
                 frame.window.gain_b
             };
-            let lsb = 3.3 / 4096. / case.fixed[channel] / gain.as_num() as f64;
+            let lsb = 3.3 / 4096. / case.setup.fixed[channel] / gain.as_num() as f64;
             let peak = case.samples.iter().map(|v| v[channel].abs()).fold(0., f64::max);
             lsb / std::f64::consts::SQRT_2 + peak * 0.001
         };
-        let (s, r) = if case.swap && case.mode == ReadoutMode::Midpoint {
+        let (s, r) = if case.setup.swap && case.setup.mode == ReadoutMode::Midpoint {
             (1, 0)
         } else {
             (0, 1)
@@ -404,7 +439,7 @@ fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergenc
             case.peaks[1],
             peak_bound(r)
         );
-        if case.mode == ReadoutMode::Midpoint {
+        if case.setup.mode == ReadoutMode::Midpoint {
             assert!(top.starts_with("MI?"));
             assert!(bottom.starts_with("MQ?"));
             assert!(top.ends_with('r') && bottom.ends_with('r'));
@@ -454,8 +489,8 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
     ] {
         let initial = case(&format!("{topology}_-10"));
         let moved = case(&format!("{topology}_step"));
-        assert_eq!(initial.fixed, moved.fixed);
-        assert_eq!(initial.phase, moved.phase);
+        assert_eq!(initial.setup.fixed, moved.setup.fixed);
+        assert_eq!(initial.setup.phase, moved.setup.phase);
         let mut firmware = firmware(initial, 0.04, MidpointNormalization::ReferencePeakRatio);
         let mut pga = Pga(before.0, before.1);
         let mut recording = Vec::new();
@@ -492,7 +527,7 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
                     before
                 }
             );
-            let words = adc_words(&pga, stimulus.fixed, &stimulus.samples, block, 0., dc);
+            let words = adc_words(&pga, stimulus.setup.fixed, &stimulus.samples, block, 0., dc);
             if dc != 0. {
                 assert!(demodulate_block(&words, block).stats_a.sat_count > 0);
             }
@@ -501,7 +536,7 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
             for word in &words {
                 recording.extend(word.to_le_bytes());
             }
-            let event = firmware.push_dma(DmaEvent::Ready(&words), &mut pga, initial.mode, UNKNOWN);
+            let event = firmware.push_dma(DmaEvent::Ready(&words), &mut pga, initial.setup.mode, UNKNOWN);
             let next = (pga.gain_a(), pga.gain_b());
             assert_eq!(
                 next,
@@ -522,7 +557,7 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
             let DmaEvent::Ready(frame) = event else {
                 panic!("{topology} block {block}: expected a fresh frame, got {event:?}");
             };
-            assert_eq!(frame.mode, initial.mode);
+            assert_eq!(frame.mode, initial.setup.mode);
             assert_eq!((frame.window.gain_a, frame.window.gain_b), acquired);
             // Each accepted window repeats one waveform at one gain pair.
             // Its integer I/Q and statistics must exactly match one clean
@@ -562,10 +597,10 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
         command.arg("adc-replay");
-        if initial.mode == ReadoutMode::Midpoint {
+        if initial.setup.mode == ReadoutMode::Midpoint {
             command.args(["midpoint-synthetic", "--synthetic-calibration"]);
-            command.args(initial.fixed.map(|gain| (3.3 / 4096. / gain).to_string()));
-            command.arg(initial.phase.to_string());
+            command.args(initial.setup.fixed.map(|gain| (3.3 / 4096. / gain).to_string()));
+            command.arg(initial.setup.phase.to_string());
         } else {
             command.arg("separate");
         }
@@ -586,6 +621,144 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
         sent.unwrap();
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(stdout.lines().collect::<Vec<_>>(), expected_lines);
+    }
+}
+
+// Project the original ADC codes over the entire window with analytic
+// sin/cos. The per-axis error bound covers the half-LSB rounding of each
+// LUT weight and the final integer division in the firmware.
+fn check_adc_iq(sample: &DemodulatedSample, periods: &[AdcSampleBuffer]) -> ([[f64; 2]; 2], f64) {
+    let count = (periods.len() * LUT_LEN) as f64;
+    let scale = f64::from(IQ_AMPLITUDE) * LUT_LEN as f64 / 2.;
+    let mut actual = [[0.; 2]; 2];
+    let mut max_error: f64 = 0.;
+    for (channel, iq) in [sample.a, sample.b].into_iter().enumerate() {
+        let mut sum_i = 0.;
+        let mut sum_q = 0.;
+        let mut sum_abs = 0.;
+        for period in periods {
+            for (k, word) in period.iter().enumerate() {
+                let adc = ((word >> (16 * channel)) & 0x0fff) as i32 - ADC_MID_SCALE;
+                let (sin, cos) = (std::f64::consts::TAU * k as f64 / LUT_LEN as f64).sin_cos();
+                sum_i += f64::from(adc) * sin;
+                sum_q += f64::from(adc) * cos;
+                sum_abs += f64::from(adc.abs());
+            }
+        }
+        actual[channel] = [f64::from(iq.i) / scale, f64::from(iq.q) / scale];
+        let bound = sum_abs / count / f64::from(IQ_AMPLITUDE) + 1. / scale;
+        for (actual, expected) in actual[channel].into_iter().zip([sum_i, sum_q]) {
+            let error = (actual - 2. * expected / count).abs();
+            assert!(
+                error <= bound,
+                "channel {channel}: I/Q error {error} exceeds {bound}"
+            );
+            max_error = max_error.max(error);
+        }
+    }
+    (actual, max_error)
+}
+
+#[test]
+fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
+    use PgaGain::{
+        X4,
+        X8,
+    };
+
+    const MIXED_FRAME: u32 = 66;
+    for step in &study().drive_steps {
+        let setup = &step.setup;
+        let (before, transition) = step.periods.split_first().unwrap();
+        let settled = transition.last().unwrap();
+        let (sign, late_channel, late_fault) = match setup.mode {
+            ReadoutMode::Separate => (-1., InputChannel::A, InputFault::ExcessDistortion),
+            ReadoutMode::Midpoint => (1., InputChannel::B, InputFault::ExcessResidual),
+        };
+        for (change_block, next_gain, fresh_frame) in [(4, X4, 130), (29, X8, 132)] {
+            let last_integrated_block = change_block + transition.len() as u32 - 1;
+            assert!(last_integrated_block <= MIXED_FRAME);
+            let mut firmware = firmware_with_blocks(
+                setup,
+                0.04,
+                MidpointNormalization::ReferencePeakRatio,
+                SMOOTHING_BLOCKS,
+            );
+            let mut pga = Pga(X4, X4);
+            let mut window = Vec::new();
+
+            for block in 1_u32..=fresh_frame {
+                let values = match block.checked_sub(change_block) {
+                    None => before,
+                    Some(offset) => transition.get(offset as usize).unwrap_or(settled),
+                };
+                let acquired = if block <= MIXED_FRAME { X4 } else { next_gain };
+                assert_eq!((pga.0, pga.1), (acquired, acquired));
+                let words = adc_words(&pga, setup.fixed, values, block, 0., 0.);
+                if (3..=MIXED_FRAME).contains(&block) || block > fresh_frame - SMOOTHING_BLOCKS {
+                    window.push(words);
+                }
+                let event = firmware.push_dma(DmaEvent::Ready(&words), &mut pga, setup.mode, UNKNOWN);
+                if block != MIXED_FRAME && block != fresh_frame {
+                    assert!(
+                        matches!(event, DmaEvent::Idle),
+                        "{:?} block {block}: {event:?}",
+                        setup.mode
+                    );
+                    continue;
+                }
+                let DmaEvent::Ready(frame) = event else {
+                    panic!("{:?} block {block}: {event:?}", setup.mode);
+                };
+                assert_eq!(frame.mode, setup.mode);
+                assert_eq!(frame.window.sample.sequence, block);
+                assert_eq!((frame.window.gain_a, frame.window.gain_b), (acquired, acquired));
+                assert_eq!((pga.0, pga.1), (next_gain, next_gain));
+                assert_eq!(window.len(), SMOOTHING_BLOCKS as usize);
+                let sample = &frame.window.sample;
+                let (iq, projection_error) = check_adc_iq(sample, &window);
+                window.clear();
+
+                if block == MIXED_FRAME {
+                    let result = if next_gain == X8 {
+                        let error = ReadoutError::Measurement(MeasurementError::Input {
+                            channel: late_channel,
+                            fault:   late_fault,
+                        });
+                        assert_eq!(frame.reading, Err(error));
+                        format!("{error:?}")
+                    } else {
+                        let value = reading(&frame);
+                        assert_eq!(value[0].signum(), sign);
+                        format!("{value:?}")
+                    };
+                    let energy_pct = [sample.stats_a, sample.stats_b].map(|stats| {
+                        (2. * f64::from(stats.sq_sum) / LUT_LEN as f64).sqrt() * 100.
+                            / f64::from(IQ_AMPLITUDE)
+                    });
+                    eprintln!(
+                        "{:?} drive step #{change_block}, periodic by #{last_integrated_block}: mixed I/Q {iq:.4?}, \
+                         max projection error {projection_error:.4} ADC counts; \
+                         peak-equivalent energy {energy_pct:.2?}%; {result}; ×4 -> ×{}",
+                        setup.mode,
+                        next_gain.as_num()
+                    );
+                } else {
+                    let value = reading(&frame);
+                    let error = (value[0] - step.settled[0]).hypot(value[1] - step.settled[1]);
+                    assert_eq!(value[0].signum(), sign);
+                    assert!(
+                        error < 0.00035,
+                        "{:?} block {block}: {value:?}, error {error}",
+                        setup.mode
+                    );
+                    eprintln!(
+                        "{:?} settled #{block}: {value:.8?}, error {error:.8e} V/V",
+                        setup.mode
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -636,14 +809,21 @@ fn physical_noisy_window_reduces_error_against_single_period_measurements() {
     let case = case("midpoint_10");
     let mut averaged = firmware(case, 0.04, MidpointNormalization::ReferencePeakRatio);
     // Same configured Readout and ADC samples; only accumulation length differs.
-    let mut single = firmware_with_blocks(case, 0.04, MidpointNormalization::ReferencePeakRatio, 1);
+    let mut single = firmware_with_blocks(&case.setup, 0.04, MidpointNormalization::ReferencePeakRatio, 1);
     let mut long_pga = Pga(PgaGain::X8, PgaGain::X4);
     let mut short_pga = Pga(PgaGain::X8, PgaGain::X4);
     let mut squared_error = 0.;
     let mut count = 0;
     let mut average = None;
     for sequence in 0..66 {
-        let sample = adc(&long_pga, case.fixed, &case.samples, sequence, 0.0005, 0.0002);
+        let sample = adc(
+            &long_pga,
+            case.setup.fixed,
+            &case.samples,
+            sequence,
+            0.0005,
+            0.0002,
+        );
         average = averaged.push(sample, &mut long_pga, UNKNOWN);
         if let Some(frame) = single.push(sample, &mut short_pga, UNKNOWN) {
             let v = reading(&frame);
@@ -674,7 +854,7 @@ fn independently_confirmed_physical_centre_is_valid_but_open_lead_stays_unverifi
     let mut frame = None;
     for sequence in 0..66 {
         frame = firmware.push(
-            adc(&pga, centre.fixed, &centre.samples, sequence, 0., 0.),
+            adc(&pga, centre.setup.fixed, &centre.samples, sequence, 0., 0.),
             &mut pga,
             DiagnosticEvidence {
                 sensor: SensorIntegrity::Confirmed,
@@ -725,7 +905,7 @@ fn physical_source_loss_and_open_signal_lead_do_not_become_verified_nulls() {
     // exactly its final settled state through all 66 source-off periods.
     for sequence in 0..66 {
         firmware.push(
-            adc(&pga, case.fixed, &case.samples, sequence, 0., 0.),
+            adc(&pga, case.setup.fixed, &case.samples, sequence, 0., 0.),
             &mut pga,
             UNKNOWN,
         );
@@ -733,7 +913,7 @@ fn physical_source_loss_and_open_signal_lead_do_not_become_verified_nulls() {
     let mut frames = Vec::new();
     for (k, values) in study().loss.chunks_exact(LUT_LEN).enumerate() {
         if let Some(frame) = firmware.push(
-            adc(&pga, case.fixed, values, 66 + k as u32, 0., 0.),
+            adc(&pga, case.setup.fixed, values, 66 + k as u32, 0., 0.),
             &mut pga,
             UNKNOWN,
         ) {
@@ -784,7 +964,7 @@ fn physical_source_loss_and_open_signal_lead_do_not_become_verified_nulls() {
         };
         for sequence in 0..66 {
             frame = firmware.push(
-                adc(&pga, case.fixed, values, sequence, 0., 0.),
+                adc(&pga, case.setup.fixed, values, sequence, 0., 0.),
                 &mut pga,
                 evidence,
             );

@@ -36,11 +36,13 @@ class Period:
 
 
 def periodic_response(model, topology, frequency_hz, drive_v_rms, steps_per_cycle=256,
-                      max_cycles=100, periodic_tolerance=1e-7, initial_state=None):
+                      max_cycles=100, periodic_tolerance=1e-7, initial_state=None, *,
+                      on_cycle=None):
     """Advance state continuously; refuse to label an unsettled trace periodic.
 
     Compare the entire last two cycles in currents, flux and polarization.
     Resume a prepared state by passing it explicitly; never erase pinning memory.
+    on_cycle receives each completed cycle, including the unsettled ones.
     A scalar model cannot represent all real minor loops or magnetic aging.
     """
     if (not math.isfinite(frequency_hz) or frequency_hz <= 0
@@ -60,6 +62,9 @@ def periodic_response(model, topology, frequency_hz, drive_v_rms, steps_per_cycl
             step = model.step(state, dt, drive, topology)
             state = step.state
             samples.append(step)
+        samples = tuple(samples)
+        if on_cycle is not None:
+            on_cycle(samples)
         # Physical scales keep units from being mixed in the stopping criterion.
         channels = [tuple(s.state.currents_a[k] for s in samples) for k in range(3)]
         for k, path in enumerate(model.paths):
@@ -70,7 +75,7 @@ def periodic_response(model, topology, frequency_hz, drive_v_rms, steps_per_cycl
             error = max(max(abs(a-b) for a, b in zip(new, old)) / max(
                 1e-9, max(abs(v) for v in (*new, *old))) for new, old in zip(channels, previous))
             if error <= periodic_tolerance:
-                return Period(tuple(samples), cycle, error)
+                return Period(samples, cycle, error)
         previous = channels
     raise ArithmeticError(f"not periodic after {max_cycles} cycles (relative change {error:.3g})")
 
