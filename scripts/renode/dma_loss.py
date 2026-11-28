@@ -45,32 +45,56 @@ def pga_gains(csrs):
     return tuple(2 << code for code in codes)
 
 
+def run_for(seconds):
+    monitor.Parse('emulation RunFor "' + seconds + '"')
+
+
+def boot(bus):
+    # Сброс PWR: Range1 без boost. Остальные регистры PWR хранятся в памяти.
+    bus.WriteDoubleWord(0x40007000, 0x0200)  # CR1.VOS = Range1
+    bus.WriteDoubleWord(0x40007080, 0x0100)  # CR5.R1MODE = normal
+    run_for("0.002")
+    faults = bus.ReadDoubleWord(ADC_STARTUP_FAULTS)
+    require(faults == 0, "нарушен порядок или настройка запуска: " + ", ".join(
+        stage for bit, stage in enumerate(STARTUP_STAGES) if faults & (1 << bit)))
+    require(bus.ReadDoubleWord(ADC1_CR) & ADSTART, "ADC1 не ждёт TIM6_TRGO")
+    require((bus.ReadDoubleWord(DMA1_CCR2) & 0xf) == 0xf, "DMA1_CH2 не взведён")
+    require(bus.ReadDoubleWord(DMA1_CNDTR2) == 2 * BLOCK_LEN, "неверный размер кольца DMA")
+    require(bus.ReadDoubleWord(DMA1_ISR) == 0, "при запуске остались флаги DMA")
+    ring = bus.ReadDoubleWord(DMA1_CMAR2)
+    require(0x20000000 <= ring <= 0x20020000 - 8 * BLOCK_LEN, "CMAR2 вне SRAM")
+    return ring
+
+
+SINE = [sin(2 * pi * k / BLOCK_LEN) for k in range(BLOCK_LEN)]
+REFERENCE = [int(round(2047 * value)) for value in SINE]
+
+
+def stage_period(bus, amplitudes):
+    a, b = ([int(round(amplitude * value)) for value in SINE] for amplitude in amplitudes)
+    for k, (delta_a, delta_b) in enumerate(zip(a, b)):
+        word = (2048 + delta_a) | ((2048 + delta_b) << 16)
+        bus.WriteDoubleWord(DMA_INPUT + 4 * k, word)
+    return tuple(sum(delta * ref for delta, ref in zip(channel, REFERENCE)) for channel in (a, b))
+
+
+def dma_irq(machine, ack, pending=0):
+    machine["sysbus.nvic"].SetPendingIRQ(IRQ)
+    run_for("0.0004")
+    # Чтение IFCR в стенде возвращает маску последней записи W1C.
+    bus = machine.SystemBus
+    actual_ack = bus.ReadDoubleWord(DMA1_IFCR)
+    actual_pending = bus.ReadDoubleWord(DMA1_ISR)
+    require((actual_ack, actual_pending) == (ack, pending),
+            "IFCR/ISR = {}/{}, ожидалось {}/{}".format(
+                hex(int(actual_ack)), hex(int(actual_pending)), hex(ack), hex(pending)))
+
+
 def run_dma_loss(layout, rtt_addr, stop_frame):
     tag_addr, tag_size, sequence_addr, i_addr, i_b_addr, frame_addr, frame_size = layout
     machine = monitor.Machine
     bus = machine.SystemBus
-    nvic = machine["sysbus.nvic"]
-
-    def run_for(seconds):
-        monitor.Parse('emulation RunFor "' + seconds + '"')
-
-    def boot():
-        # Сброс PWR: Range1 без boost. Остальные регистры PWR хранятся в памяти.
-        bus.WriteDoubleWord(0x40007000, 0x0200)  # CR1.VOS = Range1
-        bus.WriteDoubleWord(0x40007080, 0x0100)  # CR5.R1MODE = normal
-        run_for("0.002")
-        faults = bus.ReadDoubleWord(ADC_STARTUP_FAULTS)
-        require(faults == 0, "нарушен порядок или настройка запуска: " + ", ".join(
-            stage for bit, stage in enumerate(STARTUP_STAGES) if faults & (1 << bit)))
-        require(bus.ReadDoubleWord(ADC1_CR) & ADSTART, "ADC1 не ждёт TIM6_TRGO")
-        require((bus.ReadDoubleWord(DMA1_CCR2) & 0xf) == 0xf, "DMA1_CH2 не взведён")
-        require(bus.ReadDoubleWord(DMA1_CNDTR2) == 2 * BLOCK_LEN, "неверный размер кольца DMA")
-        require(bus.ReadDoubleWord(DMA1_ISR) == 0, "при запуске остались флаги DMA")
-        ring = bus.ReadDoubleWord(DMA1_CMAR2)
-        require(0x20000000 <= ring <= 0x20020000 - 8 * BLOCK_LEN, "CMAR2 вне SRAM")
-        return ring
-
-    ring = boot()
+    ring = boot(bus)
 
     # Начальное latest=None даёт значение дискриминанта из этого ELF.
     def tag():
@@ -90,28 +114,11 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
         require(actual_i == expected_i,
                 "I канала A {}, ожидалось {} для кадра #{}".format(actual_i, expected_i, sequence))
 
-    sine = [sin(2 * pi * k / BLOCK_LEN) for k in range(BLOCK_LEN)]
-    reference = [int(round(2047 * value)) for value in sine]
-
-    def stage_period(amplitudes):
-        a, b = ([int(round(amplitude * value)) for value in sine] for amplitude in amplitudes)
-        for k, (delta_a, delta_b) in enumerate(zip(a, b)):
-            word = (2048 + delta_a) | ((2048 + delta_b) << 16)
-            bus.WriteDoubleWord(DMA_INPUT + 4 * k, word)
-        return tuple(sum(delta * ref for delta, ref in zip(channel, reference)) for channel in (a, b))
-
     def stage_block(amplitude):
-        return stage_period((amplitude, amplitude))[0]
+        return stage_period(bus, (amplitude, amplitude))[0]
 
     def irq(ack, pending=0):
-        nvic.SetPendingIRQ(IRQ)
-        run_for("0.0004")
-        # Чтение IFCR в стенде возвращает маску последней записи W1C.
-        actual_ack = bus.ReadDoubleWord(DMA1_IFCR)
-        actual_pending = bus.ReadDoubleWord(DMA1_ISR)
-        require((actual_ack, actual_pending) == (ack, pending),
-                "IFCR/ISR = {}/{}, ожидалось {}/{}".format(
-                    hex(int(actual_ack)), hex(int(actual_pending)), hex(ack), hex(pending)))
+        dma_irq(machine, ack, pending)
 
     def complete_half(flag):
         bus.WriteDoubleWord(DMA_INJECT, flag)
@@ -192,7 +199,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
 
     monitor.Parse("machine Reset")
     require(bus.ReadDoubleWord(DMA1_CCR2) == 0, "сброс не очистил CCR2")
-    boot()
+    boot(bus)
     no_frame("после сброса")
     stage_block(-1024)
     for k in range(1, QUARANTINE + 1):
@@ -218,7 +225,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
     def stage_inputs(input_peaks):
         # Уровни на входе выражены в отсчётах при единичном усилении.
         # Каждая форма масштабируется по только что прочитанной паре CSR.
-        return stage_period(tuple(peak * gain for peak, gain in zip(input_peaks, pga_gains(read_csrs()))))
+        return stage_period(bus, tuple(peak * gain for peak, gain in zip(input_peaks, pga_gains(read_csrs()))))
 
     def read_hex(address, size):
         return BitConverter.ToString(bus.ReadBytes(address, size)).replace("-", "")
@@ -235,7 +242,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
 
     def run_pga_scenario(lose_transition):
         monitor.Parse("machine Reset")
-        pga_ring = boot()
+        pga_ring = boot(bus)
         no_frame("перед сценарием PGA")
         initial_csrs = read_csrs()
         initial_gains = pga_gains(initial_csrs)

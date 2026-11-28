@@ -12,9 +12,7 @@ STOP_MESSAGE = "ADC DMA transfer error; acquisition stopped, reset required"
 
 
 # GDB читает типы из DWARF того же ELF, который загрузит Renode.
-GDB_LAYOUT = """
-resource = gdb.parse_and_eval("'lvdt::app::__rtic_internal_shared_resource_latest'")
-
+GDB_MEMBER = """
 def member(location, *path):
     address, ty = location
     for name in path:
@@ -22,12 +20,15 @@ def member(location, *path):
         address += field.bitpos // 8
         ty = field.type
     return address, ty
+"""
 
+GDB_LAYOUT = GDB_MEMBER + """
 def discriminant(location):
     address, ty = location
     (tag,) = (field for field in ty.fields() if field.artificial)
     return address + tag.bitpos // 8, tag.type.sizeof
 
+resource = gdb.parse_and_eval("'lvdt::app::__rtic_internal_shared_resource_latest'")
 latest = member((int(resource.address), resource.type), "__0", "value", "value", "value")
 frame = member(latest, "Some", "__0")
 window = member(frame, "window")
