@@ -1,7 +1,10 @@
 //! Хостовое воспроизведение блоков из ADC12_COMMON.CDR.
 
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{
+    OsStr,
+    OsString,
+};
 use std::fs::File;
 use std::io::{
     self,
@@ -46,7 +49,8 @@ use lvdt::sampling::{
     DmaLoss,
 };
 
-const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> <gain-a> <gain-b> <файл|->\n\
+const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> [калибровка] <gain-a gain-b|--block-gains> <файл|->\n\
+                     Для midpoint-synthetic: --synthetic-calibration <вольт-на-отсчёт-A> <вольт-на-отсчёт-B> <фаза-в-радианах>.\n\
                      Ступени PGA: 2, 4, 8, 16, 32, 64. Дефис читает stdin. Формат и пример в docs/ADC_REPLAY.md.";
 
 const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
@@ -57,9 +61,44 @@ const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
 struct BlockNumber(u32);
 
+#[derive(Clone, Copy)]
 struct RecordedGain {
     a: PgaGain,
     b: PgaGain,
+}
+
+enum RecordingGains {
+    Fixed(RecordedGain),
+    PerBlock,
+}
+
+impl RecordingGains {
+    fn read_pair(&self, input: &mut impl BufRead, number: BlockNumber) -> io::Result<RecordedGain> {
+        match self {
+            Self::Fixed(pair) => Ok(*pair),
+            Self::PerBlock => {
+                let mut factors = [0; 2];
+                read_record_part(input, &mut factors, || {
+                    format!("TruncatedBlockGains block={} expected_bytes=2", number.0)
+                })?;
+                let gain = |factor, channel| {
+                    gain_from_factor(factor).ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "InvalidBlockGain block={} channel={channel} gain={factor}",
+                                number.0
+                            ),
+                        )
+                    })
+                };
+                Ok(RecordedGain {
+                    a: gain(factors[0], 'A')?,
+                    b: gain(factors[1], 'B')?,
+                })
+            }
+        }
+    }
 }
 
 impl GainControl for RecordedGain {
@@ -101,56 +140,104 @@ fn run() -> Result<(), Box<dyn Error>> {
         writeln!(out, "{USAGE}")?;
         return Ok(());
     }
-    let [command, mode, gain_a, gain_b, path] = args.as_slice() else {
+    let [command, mode, recording @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
     if command != "adc-replay" {
         return Err(USAGE.into());
     }
-    let mut pga = RecordedGain {
-        a: parse_gain(gain_a)?,
-        b: parse_gain(gain_b)?,
-    };
-    let (mode, profile) = match mode.to_str() {
-        Some("separate") => (ReadoutMode::Separate, None),
-        Some("midpoint") => (ReadoutMode::Midpoint, readout_config::midpoint_profile()),
-        Some("midpoint-synthetic") => (ReadoutMode::Midpoint, Some(synthetic_profile(&pga))),
+    let (mode, profile, recording) = match mode.to_str() {
+        Some("separate") => (ReadoutMode::Separate, None, recording),
+        Some("midpoint") => {
+            (
+                ReadoutMode::Midpoint,
+                readout_config::midpoint_profile(),
+                recording,
+            )
+        }
+        Some("midpoint-synthetic") => {
+            let (profile, recording) = synthetic_profile(recording)?;
+            (ReadoutMode::Midpoint, Some(profile), recording)
+        }
         _ => return Err(format!("неизвестный режим {mode:?}\n{USAGE}").into()),
+    };
+    let (gains, path) = match recording {
+        [option, path] if option == "--block-gains" => (RecordingGains::PerBlock, path),
+        [gain_a, gain_b, path] => {
+            (
+                RecordingGains::Fixed(RecordedGain {
+                    a: parse_gain(gain_a)?,
+                    b: parse_gain(gain_b)?,
+                }),
+                path,
+            )
+        }
+        _ => return Err(USAGE.into()),
     };
     let mut firmware = Firmware::new(SMOOTHING_BLOCKS, profile);
     if path == "-" {
-        replay(io::stdin().lock(), &mut out, &mut firmware, mode, &mut pga)?;
+        replay(io::stdin().lock(), &mut out, &mut firmware, mode, gains)?;
     } else {
         let path = Path::new(path);
         let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        replay(BufReader::new(file), &mut out, &mut firmware, mode, &mut pga)?;
+        replay(BufReader::new(file), &mut out, &mut firmware, mode, gains)?;
     }
     out.flush()?;
     Ok(())
 }
 
 fn parse_gain(argument: &OsStr) -> Result<PgaGain, Box<dyn Error>> {
-    let factor = argument.to_str().and_then(|value| value.parse::<u8>().ok());
-    PgaGain::ALL
-        .into_iter()
-        .find(|gain| Some(gain.as_num()) == factor)
+    argument
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .and_then(gain_from_factor)
         .ok_or_else(|| format!("недопустимая ступень PGA {argument:?}\n{USAGE}").into())
 }
 
-fn synthetic_profile(pga: &RecordedGain) -> MidpointProfile {
-    let input =
-        |channel| InputCalibration::new(channel, VoltsPerAdcCount(3.3 / 4096.0), Polarity::Normal).unwrap();
+fn gain_from_factor(factor: u8) -> Option<PgaGain> {
+    PgaGain::ALL.into_iter().find(|gain| gain.as_num() == factor)
+}
+
+fn synthetic_profile(args: &[OsString]) -> Result<(MidpointProfile, &[OsString]), Box<dyn Error>> {
+    let parse = |argument: &OsStr| {
+        argument
+            .to_str()
+            .and_then(|value| value.parse::<f32>().ok())
+            .ok_or_else(|| format!("недопустимый параметр синтетической калибровки {argument:?}"))
+    };
+    const ADC_SCALE: f32 = 3.3 / 4096.0;
+    let (scale_a, scale_b, phase, recording) = match args {
+        [option, a, b, phase, recording @ ..] if option == "--synthetic-calibration" => {
+            (parse(a)?, parse(b)?, parse(phase)?, recording)
+        }
+        _ => (ADC_SCALE, ADC_SCALE, 0.0, args),
+    };
+    let input = |channel, scale| {
+        InputCalibration::new(channel, VoltsPerAdcCount(scale), Polarity::Normal)
+            .map_err(|_| format!("недопустимый масштаб синтетического канала {channel:?}: {scale}"))
+    };
+    let phase = PhaseCalibration::new(Radians(phase))
+        .map_err(|_| format!("недопустимая фаза синтетической калибровки: {phase}"))?;
     let residual = RmsVolts(0.001);
     let limits = SignalLimits::new(PeakVolts(0.001), residual).unwrap();
-    let inputs =
-        MidpointInputs::new(input(InputChannel::A), input(InputChannel::B), residual, limits).unwrap();
+    let inputs = MidpointInputs::new(
+        input(InputChannel::A, scale_a)?,
+        input(InputChannel::B, scale_b)?,
+        residual,
+        limits,
+    )
+    .unwrap();
     let mut profile = MidpointProfile::new(
         inputs,
         MidpointNormalization::ReferencePeakRatio,
         Polarity::Normal,
     );
-    profile.set_phase(pga.a, pga.b, PhaseCalibration::new(Radians(0.0)).unwrap());
-    profile
+    for a in PgaGain::ALL {
+        for b in PgaGain::ALL {
+            profile.set_phase(a, b, phase);
+        }
+    }
+    Ok((profile, recording))
 }
 
 fn replay(
@@ -158,7 +245,7 @@ fn replay(
     mut output: impl Write,
     firmware: &mut Firmware,
     mode: ReadoutMode,
-    pga: &mut RecordedGain,
+    gains: RecordingGains,
 ) -> io::Result<()> {
     let mut previous: Option<BlockNumber> = None;
     let mut has_frame = false;
@@ -177,9 +264,10 @@ fn replay(
                 ),
             ));
         }
+        let mut pga = gains.read_pair(&mut input, number)?;
         if let Some(last) = previous {
             if number.0 - last.0 > 1 {
-                firmware.push_dma(DmaEvent::Lost(DmaLoss::Overrun), pga, mode, EVIDENCE);
+                firmware.push_dma(DmaEvent::Lost(DmaLoss::Overrun), &mut pga, mode, EVIDENCE);
                 has_frame = false;
                 writeln!(
                     output,
@@ -196,7 +284,7 @@ fn replay(
         for (sample, word) in block.iter_mut().zip(payload.chunks_exact(size_of::<u32>())) {
             *sample = u32::from_le_bytes(word.try_into().unwrap());
         }
-        if let DmaEvent::Ready(frame) = firmware.push_dma(DmaEvent::Ready(&block), pga, mode, EVIDENCE) {
+        if let DmaEvent::Ready(frame) = firmware.push_dma(DmaEvent::Ready(&block), &mut pga, mode, EVIDENCE) {
             write_frame(&mut output, number, frame)?;
             has_frame = true;
         }

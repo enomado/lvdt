@@ -31,8 +31,14 @@ fn record(bytes: &mut Vec<u8>, blocks: std::ops::RangeInclusive<u32>, a: f64, b:
 }
 
 fn replay(mode: &str, [gain_a, gain_b]: [&str; 2], bytes: &[u8]) -> Output {
+    replay_with_gains(mode, &[gain_a, gain_b], bytes)
+}
+
+fn replay_with_gains(mode: &str, gains: &[&str], bytes: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
-        .args(["adc-replay", mode, gain_a, gain_b, "-"])
+        .args(["adc-replay", mode])
+        .args(gains)
+        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -40,6 +46,24 @@ fn replay(mode: &str, [gain_a, gain_b]: [&str; 2], bytes: &[u8]) -> Output {
         .unwrap();
     child.stdin.take().unwrap().write_all(bytes).unwrap();
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn per_block_gains_reject_invalid_and_partial_records() {
+    for (tail, expected) in [
+        (&[4][..], "TruncatedBlockGains block=1 expected_bytes=2"),
+        (&[3, 8][..], "InvalidBlockGain block=1 channel=A gain=3"),
+        (&[4, 0][..], "InvalidBlockGain block=1 channel=B gain=0"),
+        (&[4, 8, 0][..], "TruncatedBlock block=1 expected_bytes=512"),
+    ] {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend(tail);
+        let output = replay_with_gains("separate", &["--block-gains"], &bytes);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(expected), "{stderr}");
+    }
 }
 
 fn assert_ratio(line: &str, expected_prefix: &str, expected_ratio: f32) {

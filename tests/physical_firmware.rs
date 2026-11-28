@@ -2,7 +2,11 @@
 //! Firmware::push (64 periods, live PGA) -> electrical reading -> OLED text.
 //! Ideal monitor/bias/gain fixtures are not a board profile or sensor fit.
 
-use std::process::Command;
+use std::io::Write;
+use std::process::{
+    Command,
+    Stdio,
+};
 use std::sync::OnceLock;
 
 use lvdt::agc::GainControl;
@@ -442,6 +446,8 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
     const FIRST_FRAME: u32 = 66;
     const GAIN_CHANGE: u32 = 130;
     const FRESH_FRAME: u32 = 196;
+    const EXTERNAL_CHANGE: u32 = 210;
+    const RECOVERED_FRAME: u32 = 275;
     for (topology, before, after, first_sign) in [
         ("separate", (X4, X4), (X2, X2), 1.),
         ("midpoint", (X8, X4), (X4, X4), -1.),
@@ -452,30 +458,61 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
         assert_eq!(initial.phase, moved.phase);
         let mut firmware = firmware(initial, 0.04, MidpointNormalization::ReferencePeakRatio);
         let mut pga = Pga(before.0, before.1);
+        let mut recording = Vec::new();
+        let mut expected_lines = Vec::new();
 
-        for block in 1..=FRESH_FRAME {
+        for block in 1..=RECOVERED_FRAME {
             // One uninterrupted acquisition. The sensor is at rest on each
             // plateau, with a pre-settled, phase-aligned waveform on the first
             // period of the new position and excitation.
-            let stimulus = if block <= FIRST_FRAME { initial } else { moved };
-            // Stress both PGA settling blocks with a known offset that rails
-            // A. The gain multipliers are already those written by AGC.
-            let dc = if (GAIN_CHANGE + 1..=GAIN_CHANGE + 2).contains(&block) {
+            let stimulus = if (FIRST_FRAME + 1..EXTERNAL_CHANGE).contains(&block) {
+                moved
+            } else {
+                initial
+            };
+            if block == EXTERNAL_CHANGE {
+                // An external PGA change interrupts an already partial window.
+                pga = Pga(before.0, before.1);
+            }
+            // Both settling blocks after either change rail A. Their metadata
+            // carries the new PGA pair from the first affected block.
+            let dc = if (GAIN_CHANGE + 1..=GAIN_CHANGE + 2).contains(&block)
+                || (EXTERNAL_CHANGE..=EXTERNAL_CHANGE + 1).contains(&block)
+            {
                 1.
             } else {
                 0.
             };
             let acquired = (pga.gain_a(), pga.gain_b());
-            assert_eq!(acquired, if block <= GAIN_CHANGE { before } else { after });
+            assert_eq!(
+                acquired,
+                if (GAIN_CHANGE + 1..EXTERNAL_CHANGE).contains(&block) {
+                    after
+                } else {
+                    before
+                }
+            );
             let words = adc_words(&pga, stimulus.fixed, &stimulus.samples, block, 0., dc);
             if dc != 0. {
                 assert!(demodulate_block(&words, block).stats_a.sat_count > 0);
             }
+            recording.extend(block.to_le_bytes());
+            recording.extend([acquired.0.as_num(), acquired.1.as_num()]);
+            for word in &words {
+                recording.extend(word.to_le_bytes());
+            }
             let event = firmware.push_dma(DmaEvent::Ready(&words), &mut pga, initial.mode, UNKNOWN);
             let next = (pga.gain_a(), pga.gain_b());
-            assert_eq!(next, if block < GAIN_CHANGE { before } else { after });
+            assert_eq!(
+                next,
+                if (GAIN_CHANGE..EXTERNAL_CHANGE).contains(&block) {
+                    after
+                } else {
+                    before
+                }
+            );
 
-            if !matches!(block, FIRST_FRAME | GAIN_CHANGE | FRESH_FRAME) {
+            if !matches!(block, FIRST_FRAME | GAIN_CHANGE | FRESH_FRAME | RECOVERED_FRAME) {
                 assert!(
                     matches!(event, DmaEvent::Idle),
                     "{topology} block {block}: {event:?}"
@@ -491,8 +528,9 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
             // Its integer I/Q and statistics must exactly match one clean
             // ADC period; the two rail blocks must leave no trace.
             assert_eq!(frame.window.sample, demodulate_block(&words, block));
-            let actual = reading(&frame);
-            let sign = if block == FIRST_FRAME {
+            let measurement = frame.reading.unwrap();
+            let actual = electrical_components(measurement);
+            let sign = if matches!(block, FIRST_FRAME | RECOVERED_FRAME) {
                 first_sign
             } else {
                 -first_sign
@@ -503,8 +541,51 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
                 "{topology} block {block}: {actual:?} != {:?}",
                 stimulus.expected
             );
+            let [ratio, quadrature] = actual;
+            let mut line = format!(
+                "frame block={block} sequence={} mode={:?} gain_a={} gain_b={} ratio={ratio:+.6}",
+                frame.window.sample.sequence,
+                frame.mode,
+                frame.window.gain_a.as_num(),
+                frame.window.gain_b.as_num(),
+            );
+            if frame.mode == ReadoutMode::Midpoint {
+                line.push_str(&format!(" quadrature={quadrature:+.6}"));
+            }
+            line.push_str(&format!(
+                " excitation={:?} sensor={:?}",
+                measurement.evidence.excitation, measurement.evidence.sensor,
+            ));
+            expected_lines.push(line);
             eprintln!("{topology} block {block}: {acquired:?} -> {next:?}, reading {actual:?}");
         }
+
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
+        command.arg("adc-replay");
+        if initial.mode == ReadoutMode::Midpoint {
+            command.args(["midpoint-synthetic", "--synthetic-calibration"]);
+            command.args(initial.fixed.map(|gain| (3.3 / 4096. / gain).to_string()));
+            command.arg(initial.phase.to_string());
+        } else {
+            command.arg("separate");
+        }
+        let mut child = command
+            .args(["--block-gains", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let sent = child.stdin.take().unwrap().write_all(&recording);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        sent.unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), expected_lines);
     }
 }
 
