@@ -45,14 +45,45 @@ adc: Python.PythonPeripheral @ sysbus 0x50000000
     initable: true
     script: '''
 if request.IsInit:
-    ADC1_CR, ADC2_CR, COMMON_CCR = 0x08, 0x108, 0x308
+    ADC1_CR, ADC2_CR, COMMON_CCR, CDR = 0x08, 0x108, 0x308, 0x30c
     ADEN, ADSTART = 1, 1 << 2
     ADVREGEN, DEEPPWD, ADCALDIF, ADCAL = [1 << bit for bit in (28, 29, 30, 31)]
     BAD_COMMON, BAD_CAL, BAD_ENABLE, BAD_START, BAD_DMA = (1, 2, 4, 8, 16)
     STARTUP_FAULTS = 0x3fc  # Тестовый регистр за пределами ADC12_COMMON.
+    TIM6_TRGO, ADC1_EVENT, ADC2_EVENT = 0x3f0, 0x3f4, 0x3f8
+    ADC1_DR, ADC2_DR = 0x40, 0x140
     registers = {ADC1_CR: DEEPPWD, ADC2_CR: DEEPPWD}
     calibrated = set()
     faults = 0
+
+    def regular_tim6_pair():
+        # Common dual mode and CFGR: single right-aligned 12-bit conversion,
+        # DMA from CDR only. Only the master uses the rising TIM6 trigger.
+        return (registers[ADC1_CR] & ADEN and registers[ADC2_CR] & ADEN
+                and registers.get(COMMON_CCR, 0) & 0x3e01f == 0x3a006
+                and registers.get(0x30, 0) & 0x7cf == 13 << 6
+                and registers.get(0x130, 0) & 0x7cf == 16 << 6
+                and registers.get(0x0c, 0) & 0x1affb == (1 << 10) | (13 << 5)
+                and registers.get(0x10c, 0) & 0x1ac1b == 0)
+
+    def sample(data, event, channel):
+        # Цифровая петля от DOR. Метка меняет каждый оборот кольца
+        # и держит A и B в разных диапазонах 12-битного ADC.
+        phase_tag = event % 1024
+        if channel == 0:
+            return 128 + data // 8 + phase_tag
+        return 2560 + (4095 - data) // 8 + phase_tag
+
+    def convert_pair(event):
+        if not registers[ADC1_CR] & ADSTART or not regular_tim6_pair():
+            return
+        bus = self.GetMachine().SystemBus
+        drive = bus.ReadDoubleWord(0x5000082c)  # DAC1_DOR1.
+        for channel, dr, stamp in ((0, ADC1_DR, ADC1_EVENT), (1, ADC2_DR, ADC2_EVENT)):
+            registers[dr] = sample(drive, event, channel)
+            registers[stamp] = event
+        registers[CDR] = registers[ADC1_DR] | (registers[ADC2_DR] << 16)
+        bus.WriteDoubleWord(0x40020104, 5)  # Запрос DMA ADC1 для общего CDR.
 
     def dma_armed():
         bus = self.GetMachine().SystemBus
@@ -65,6 +96,8 @@ if request.IsInit:
         return (ccr & 0x4fff == 0xaaf and count == 256 and source == 0x5000030c
                 and ring % 4 == 0 and 0x20000000 <= ring <= 0x20020000 - 4 * count
                 and route & 0x7f == 5)
+elif request.IsWrite and request.Offset == TIM6_TRGO:
+    convert_pair(request.Value)
 elif request.IsWrite:
     offset = request.Offset
     value = request.Value
@@ -89,11 +122,7 @@ elif request.IsWrite:
             registers[offset - 8] = 1  # ADEN поднимает ADRDY.
         if value & ADSTART and not previous & ADSTART:
             # Обе regular sequences и фронт TIM6_TRGO на master.
-            if (offset != ADC1_CR or not previous & ADEN or not registers[ADC2_CR] & ADEN
-                    or registers.get(0x30, 0) & 0x7cf != 13 << 6
-                    or registers.get(0x130, 0) & 0x7cf != 16 << 6
-                    or registers.get(0x0c, 0) & 0xfe0 != (1 << 10) | (13 << 5)
-                    or registers.get(0x10c, 0) & 0xc00):
+            if offset != ADC1_CR or not regular_tim6_pair():
                 faults |= BAD_START
             if not dma_armed():
                 faults |= BAD_DMA
@@ -117,29 +146,61 @@ dma: Python.PythonPeripheral @ sysbus 0x40020000
     initable: true
     script: '''
 if request.IsInit:
-    ISR, IFCR, CCR2, CNDTR2, CMAR2 = 0x00, 0x04, 0x1c, 0x20, 0x28
+    ISR, IFCR, CCR1, CCR2 = 0x00, 0x04, 0x08, 0x1c
+    CNDTR1, CNDTR2, CMAR2 = 0x0c, 0x20, 0x28
     EN = 1
     ADC1_CR, ADSTART = 0x50000008, 1 << 2
     TC, HT, TE = 0x20, 0x40, 0x80
-    INJECT, INPUT = 0x100, 0x200
+    INJECT, DMA_REQUEST, INPUT = 0x100, 0x104, 0x200
     LATE_TC = 1 << 8
     registers = {}
     late_tc = False
-    reload_count = 0
+    reload_count = {CNDTR1: 0, CNDTR2: 0}
+
+    def transfer(request_id):
+        # Запросы DAC1_CH1 и ADC1. CCR задаёт направление, ширину
+        # обоих портов, инкремент памяти и циклический режим.
+        if request_id == 6:
+            ccr, config, mux, shift = CCR1, 0x6b1, 0x40020800, 0
+        elif request_id == 5:
+            ccr, config, mux, shift = CCR2, 0xaa1, 0x40020804, 4
+        else:
+            return
+        bus = self.GetMachine().SystemBus
+        if registers.get(ccr, 0) & 0x4ff1 != config or bus.ReadDoubleWord(mux) & 0x7f != request_id:
+            return
+        cndtr, cpar, cmar = ccr + 4, ccr + 8, ccr + 12
+        remaining = registers[cndtr]
+        if not remaining:
+            return
+        total = reload_count[cndtr]
+        index = total - remaining
+        if request_id == 6:
+            sample = bus.ReadWord(registers[cmar] + 2 * index)
+            bus.WriteDoubleWord(registers[cpar], sample)
+        else:
+            word = bus.ReadDoubleWord(registers[cpar])
+            bus.WriteDoubleWord(registers[cmar] + 4 * index, word)
+        remaining -= 1
+        registers[cndtr] = remaining or total
+        flag = 2 if remaining == 0 else 4 if remaining == total // 2 else 0
+        registers[ISR] = registers.get(ISR, 0) | (flag << shift)
 
     def complete_half(flag):
-        count = reload_count // 2
+        count = reload_count[CNDTR2] // 2
         start = registers[CMAR2] + (4 * count if flag == TC else 0)
         bus = self.GetMachine().SystemBus
         for k in range(count):
             offset = 4 * k
             bus.WriteDoubleWord(start + offset, registers[INPUT + offset])
-        registers[CNDTR2] = count if flag == HT else reload_count
+        registers[CNDTR2] = count if flag == HT else reload_count[CNDTR2]
         registers[ISR] = registers.get(ISR, 0) | flag
 elif request.IsWrite:
     offset = request.Offset
     value = request.Value
-    if offset == INJECT:  # Порт сценария, за пределами регистров DMA1.
+    if offset == DMA_REQUEST:
+        transfer(value)
+    elif offset == INJECT:  # Порт сценария, за пределами регистров DMA1.
         bus = self.GetMachine().SystemBus
         if registers.get(CCR2, 0) & EN and bus.ReadDoubleWord(ADC1_CR) & ADSTART:
             if value == TE:
@@ -157,8 +218,8 @@ elif request.IsWrite:
             # W1C для обоих каналов, включая групповой сброс при настройке.
             clear = value | (0x0f if value & 1 else 0) | (0xf0 if value & 0x10 else 0)
             registers[ISR] = registers.get(ISR, 0) & ~clear
-        elif offset == CNDTR2 and not registers.get(CCR2, 0) & EN:
-            reload_count = value
+        elif offset in reload_count and not registers.get(offset - 4, 0) & EN:
+            reload_count[offset] = value
 elif request.IsRead:
     offset = request.Offset
     request.Value = registers.get(offset, 0)
@@ -168,9 +229,63 @@ elif request.IsRead:
         complete_half(TC)
 '''
 
-// Периферия, для которой при старте достаточно чтения своих записей.
-tim6: Memory.MappedMemory @ sysbus 0x40001000
+tim6: Python.PythonPeripheral @ sysbus 0x40001000
     size: 0x400
+    initable: true
+    script: '''
+if request.IsInit:
+    CR1, CR2, SR = 0x00, 0x04, 0x10
+    STEP_UPDATE = 0x3fc  # Запись подаёт update, чтение возвращает номер TRGO.
+    registers = {}
+    event = 0
+elif request.IsWrite:
+    offset = request.Offset
+    if offset == STEP_UPDATE:
+        if registers.get(CR1, 0) & 3 == 1:  # CEN и разрешённый update.
+            registers[SR] = registers.get(SR, 0) | 1
+            if registers.get(CR2, 0) & 0x70 == 0x20:  # MMS = update.
+                event += 1
+                bus = self.GetMachine().SystemBus
+                bus.WriteDoubleWord(0x50000bfc, event)  # DAC1: тот же TRGO.
+                bus.WriteDoubleWord(0x500003f0, event)  # ADC12.
+    elif offset == SR:
+        registers[SR] = registers.get(SR, 0) & request.Value
+    else:
+        registers[offset] = request.Value
+elif request.IsRead:
+    offset = request.Offset
+    request.Value = event if offset == STEP_UPDATE else registers.get(offset, 0)
+'''
+
+dac1: Python.PythonPeripheral @ sysbus 0x50000800
+    size: 0x400
+    initable: true
+    script: '''
+if request.IsInit:
+    CR, DHR12R1, DOR1, SR = 0x00, 0x08, 0x2c, 0x34
+    TIM6_TRGO = 0x3fc
+    registers = {}
+elif request.IsWrite:
+    offset = request.Offset
+    if offset == TIM6_TRGO:
+        cr = registers.get(CR, 0)
+        if cr & 0x3f == 0x1f:  # EN1, TEN1, TSEL1 = TIM6_TRGO.
+            # RM0440 §22.4.8: триггер переносит DHR в DOR, затем
+            # DMA загружает очередной элемент LUT в DHR.
+            registers[DOR1] = registers.get(DHR12R1, 0)
+            if cr & (1 << 12):  # DMAEN1.
+                self.GetMachine().SystemBus.WriteDoubleWord(0x40020104, 6)
+    elif offset == DHR12R1:
+        registers[offset] = request.Value & 0xfff
+    elif offset == SR:
+        registers[SR] = registers.get(SR, 0) & ~request.Value
+    else:
+        registers[offset] = request.Value
+elif request.IsRead:
+    request.Value = registers.get(request.Offset, 0)
+'''
+
+// Периферия, для которой при старте достаточно чтения своих записей.
 pwr: Memory.MappedMemory @ sysbus 0x40007000
     size: 0x400
 syscfg_opamp: Python.PythonPeripheral @ sysbus 0x40010000
@@ -198,7 +313,5 @@ flash_regs: Memory.MappedMemory @ sysbus 0x40022000
     size: 0x400
 gpio_abc: Memory.MappedMemory @ sysbus 0x48000000
     size: 0xC00
-dac1: Memory.MappedMemory @ sysbus 0x50000800
-    size: 0x400
 dbgmcu: Memory.MappedMemory @ sysbus 0xe0042000
     size: 0x400
