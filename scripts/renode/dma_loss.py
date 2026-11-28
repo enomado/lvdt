@@ -10,8 +10,10 @@ DMA1_CCR2 = DMA1_ISR + 0x1c
 DMA1_CNDTR2 = DMA1_CCR2 + 4
 DMA1_CMAR2 = DMA1_CCR2 + 12
 DMA_INJECT = DMA1_ISR + 0x100
+DMA_INPUT = DMA1_ISR + 0x200
 LATE_TC = 1 << 8
-TC, HT = 0x20, 0x40
+EN = 1
+TC, HT, TE = 0x20, 0x40, 0x80
 IRQ = 16 + 12  # Номер исключения Cortex-M для DMA1_CH2.
 
 BLOCK_LEN = 128
@@ -25,7 +27,7 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr):
+def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr, rtt_addr, stop_frame):
     machine = monitor.Machine
     bus = machine.SystemBus
     nvic = machine["sysbus.nvic"]
@@ -33,14 +35,19 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr):
     def run_for(seconds):
         monitor.Parse('emulation RunFor "' + seconds + '"')
 
-    # Сброс PWR: Range1 без boost. Остальные регистры PWR хранятся в памяти.
-    bus.WriteDoubleWord(0x40007000, 0x0200)  # CR1.VOS = Range1
-    bus.WriteDoubleWord(0x40007080, 0x0100)  # CR5.R1MODE = normal
-    run_for("0.002")
-    require((bus.ReadDoubleWord(DMA1_CCR2) & 0xf) == 0xf, "DMA1_CH2 не взведён")
-    require(bus.ReadDoubleWord(DMA1_CNDTR2) == 2 * BLOCK_LEN, "неверный размер кольца DMA")
-    ring = bus.ReadDoubleWord(DMA1_CMAR2)
-    require(0x20000000 <= ring <= 0x20020000 - 8 * BLOCK_LEN, "CMAR2 вне SRAM")
+    def boot():
+        # Сброс PWR: Range1 без boost. Остальные регистры PWR хранятся в памяти.
+        bus.WriteDoubleWord(0x40007000, 0x0200)  # CR1.VOS = Range1
+        bus.WriteDoubleWord(0x40007080, 0x0100)  # CR5.R1MODE = normal
+        run_for("0.002")
+        require((bus.ReadDoubleWord(DMA1_CCR2) & 0xf) == 0xf, "DMA1_CH2 не взведён")
+        require(bus.ReadDoubleWord(DMA1_CNDTR2) == 2 * BLOCK_LEN, "неверный размер кольца DMA")
+        require(bus.ReadDoubleWord(DMA1_ISR) == 0, "при запуске остались флаги DMA")
+        ring = bus.ReadDoubleWord(DMA1_CMAR2)
+        require(0x20000000 <= ring <= 0x20020000 - 8 * BLOCK_LEN, "CMAR2 вне SRAM")
+        return ring
+
+    ring = boot()
 
     # Начальное latest=None даёт значение дискриминанта из этого ELF.
     def tag():
@@ -60,12 +67,12 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr):
         require(actual_i == expected_i,
                 "I канала A {}, ожидалось {} для кадра #{}".format(actual_i, expected_i, sequence))
 
-    def fill_ring(amplitude):
+    def stage_block(amplitude):
         sine = [sin(2 * pi * k / BLOCK_LEN) for k in range(BLOCK_LEN)]
         samples = [int(round(amplitude * value)) for value in sine]
-        for k, delta in enumerate(samples * 2):
+        for k, delta in enumerate(samples):
             adc = 2048 + delta
-            bus.WriteDoubleWord(ring + 4 * k, adc | (adc << 16))
+            bus.WriteDoubleWord(DMA_INPUT + 4 * k, adc | (adc << 16))
         return sum(delta * int(round(2047 * value)) for delta, value in zip(samples, sine))
 
     def irq(ack, pending=0):
@@ -75,15 +82,14 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr):
         actual_ack = bus.ReadDoubleWord(DMA1_IFCR)
         actual_pending = bus.ReadDoubleWord(DMA1_ISR)
         require((actual_ack, actual_pending) == (ack, pending),
-                "IFCR/ISR = {:#x}/{:#x}, ожидалось {:#x}/{:#x}".format(
-                    actual_ack, actual_pending, ack, pending))
+                "IFCR/ISR = {}/{}, ожидалось {}/{}".format(
+                    hex(int(actual_ack)), hex(int(actual_pending)), hex(ack), hex(pending)))
 
     def complete_half(flag):
-        bus.WriteDoubleWord(DMA1_CNDTR2, BLOCK_LEN if flag == HT else 2 * BLOCK_LEN)
         bus.WriteDoubleWord(DMA_INJECT, flag)
         irq(flag)
 
-    old_i = fill_ring(1024)
+    old_i = stage_block(1024)
     first = QUARANTINE + WINDOW
     before_loss = first + PARTIAL
     for sequence in range(1, before_loss + 1):
@@ -93,7 +99,6 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr):
         else:
             frame(first, old_i)
 
-    bus.WriteDoubleWord(DMA1_CNDTR2, BLOCK_LEN)
     bus.WriteDoubleWord(DMA_INJECT, HT | LATE_TC)
     irq(HT, pending=TC)
     no_frame("поздний TC")
@@ -105,19 +110,80 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr):
     complete_half(HT)
     no_frame("второй карантинный блок")
 
-    new_i = fill_ring(-1024)
+    new_i = stage_block(-1024)
     for k in range(1, WINDOW + 1):
         complete_half(TC if k % 2 else HT)
         if k < WINDOW:
             no_frame("новое окно, блок {}".format(k))
     recovered = before_loss + QUARANTINE + WINDOW
     frame(recovered, new_i)
-    print("LVDT DMA LOSS PASS ({} -> {}, TC preserved, {} + {} blocks)".format(
-        first, recovered, QUARANTINE, WINDOW))
+
+    # Первый восходящий канал SEGGER RTT: pBuffer, SizeOfBuffer, WrOff.
+    require(tuple(bus.ReadBytes(rtt_addr, 10)) == tuple(map(ord, "SEGGER RTT")),
+            "не найдена сигнатура RTT")
+    require(bus.ReadDoubleWord(rtt_addr + 16) == 1, "ожидался один канал RTT")
+    rtt_buffer = bus.ReadDoubleWord(rtt_addr + 28)
+    rtt_size = bus.ReadDoubleWord(rtt_addr + 32)
+    rtt_write = rtt_addr + 36
+    before_te = bus.ReadDoubleWord(rtt_write)
+    require(0 < before_te < rtt_size, "RTT не записал стартовые сообщения")
+
+    # Следующая готовая половина — первая. Watchpoint срабатывает на чтении
+    # из её середины, между двумя чтениями CNDTR2 в обработчике.
+    watch_addr = ring + 4 * (BLOCK_LEN // 2)
+    monitor.Parse('sysbus AddWatchpointHook {} DoubleWord Read "'
+                  'cpu.GetMachine().SystemBus.WriteDoubleWord({}, {})"'.format(
+                      watch_addr, DMA_INJECT, TE))
+    bus.WriteDoubleWord(DMA_INJECT, HT)
+    irq(TE)
+    bus.RemoveAllWatchpointHooks(watch_addr)
+    stopped_ccr = bus.ReadDoubleWord(DMA1_CCR2)
+    require(stopped_ccr & EN == 0, "TE не отключил DMA1_CH2")
+    no_frame("TE при копировании")
+
+    after_te = bus.ReadDoubleWord(rtt_write)
+    require(after_te < rtt_size, "неверный указатель записи RTT")
+    packet = [bus.ReadByte(rtt_buffer + (before_te + k) % rtt_size)
+              for k in range((after_te - before_te) % rtt_size)]
+    actual = "".join("%02x" % int(byte) for byte in packet)
+    require(actual == stop_frame, "пакет RTT после TE: {}, ожидался {}".format(actual, stop_frame))
+
+    # За целое стартовое окно запросов DMA не должен выдать ни одного блока.
+    stopped_count = bus.ReadDoubleWord(DMA1_CNDTR2)
+    stopped_ring = tuple(bus.ReadBytes(ring, 8 * BLOCK_LEN))
+    stage_block(1024)
+    for k in range(first):
+        bus.WriteDoubleWord(DMA_INJECT, TC if k % 2 == 0 else HT)
+        run_for("0.0004")
+        require(bus.ReadDoubleWord(DMA1_ISR) == 0, "остановленный DMA выставил флаг")
+        require(bus.ReadDoubleWord(DMA1_CCR2) == stopped_ccr, "DMA взведён без сброса")
+        require(bus.ReadDoubleWord(DMA1_CNDTR2) == stopped_count, "CNDTR2 изменился после TE")
+        no_frame("до сброса")
+    require(tuple(bus.ReadBytes(ring, 8 * BLOCK_LEN)) == stopped_ring,
+            "остановленный DMA записал данные в кольцо")
+
+    monitor.Parse("machine Reset")
+    require(bus.ReadDoubleWord(DMA1_CCR2) == 0, "сброс не очистил CCR2")
+    boot()
+    no_frame("после сброса")
+    stage_block(-1024)
+    for k in range(1, QUARANTINE + 1):
+        complete_half(HT if k % 2 else TC)
+        no_frame("стартовый карантин, блок {}".format(k))
+    reset_i = stage_block(1024)
+    for k in range(QUARANTINE + 1, first + 1):
+        complete_half(HT if k % 2 else TC)
+        if k < first:
+            no_frame("окно после сброса, блок {}".format(k))
+    frame(first, reset_i)
+
+    print("LVDT DMA LOSS PASS ({} -> {}, TC preserved; "
+          "TE acknowledged, RTT stop, {} requests blocked; reset -> {} after {} + {} blocks)".format(
+              first, recovered, first, first, QUARANTINE, WINDOW))
 
 
-def mc_run_dma_loss(tag, width, sequence, i):
+def mc_run_dma_loss(tag, width, sequence, i, rtt, stop_frame):
     try:
-        run_dma_loss(tag, width, sequence, i)
+        run_dma_loss(tag, width, sequence, i, rtt, stop_frame)
     except AssertionError as error:
         print("LVDT DMA LOSS FAIL: {}".format(error))

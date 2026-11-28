@@ -65,26 +65,45 @@ dma: Python.PythonPeripheral @ sysbus 0x40020000
     initable: true
     script: '''
 if request.IsInit:
-    ISR, IFCR, CCR2, CNDTR2 = 0x00, 0x04, 0x1c, 0x20
-    TC, HT = 0x20, 0x40
-    INJECT = 0x100
+    ISR, IFCR, CCR2, CNDTR2, CMAR2 = 0x00, 0x04, 0x1c, 0x20, 0x28
+    EN = 1
+    TC, HT, TE = 0x20, 0x40, 0x80
+    INJECT, INPUT = 0x100, 0x200
     LATE_TC = 1 << 8
     registers = {}
     late_tc = False
     reload_count = 0
+
+    def complete_half(flag):
+        count = reload_count // 2
+        start = registers[CMAR2] + (4 * count if flag == TC else 0)
+        bus = self.GetMachine().SystemBus
+        for k in range(count):
+            offset = 4 * k
+            bus.WriteDoubleWord(start + offset, registers[INPUT + offset])
+        registers[CNDTR2] = count if flag == HT else reload_count
+        registers[ISR] = registers.get(ISR, 0) | flag
 elif request.IsWrite:
     offset = request.Offset
     value = request.Value
     if offset == INJECT:  # Порт сценария, за пределами регистров DMA1.
-        late_tc = bool(value & LATE_TC)
-        registers[ISR] = value & (HT | TC)
+        if registers.get(CCR2, 0) & EN:
+            if value == TE:
+                # Ошибка DMA сбрасывает EN аппаратно. CNDTR2 остаётся
+                # прежним: ошибочный перенос не записал слово в SRAM.
+                registers[CCR2] &= ~EN
+                registers[ISR] = registers.get(ISR, 0) | TE
+                late_tc = False
+            else:
+                late_tc = bool(value & LATE_TC)
+                complete_half(value & (HT | TC))
     else:
         registers[offset] = value
         if offset == IFCR:
             # W1C для обоих каналов, включая групповой сброс при настройке.
             clear = value | (0x0f if value & 1 else 0) | (0xf0 if value & 0x10 else 0)
             registers[ISR] = registers.get(ISR, 0) & ~clear
-        elif offset == CNDTR2 and not registers.get(CCR2, 0) & 1:
+        elif offset == CNDTR2 and not registers.get(CCR2, 0) & EN:
             reload_count = value
 elif request.IsRead:
     offset = request.Offset
@@ -92,8 +111,7 @@ elif request.IsRead:
     if offset == ISR and late_tc:
         # Возвращаем HT. К записи IFCR DMA уже завершил вторую половину.
         late_tc = False
-        registers[ISR] |= TC
-        registers[CNDTR2] = reload_count
+        complete_half(TC)
 '''
 
 // Периферия, для которой при старте достаточно чтения своих записей.
