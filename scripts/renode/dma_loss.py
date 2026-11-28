@@ -21,6 +21,13 @@ EN = 1
 TC, HT, TE = 0x20, 0x40, 0x80
 IRQ = 16 + 12  # Номер исключения Cortex-M для DMA1_CH2.
 
+OPAMP_CSR = (0x40010300, 0x40010304)
+OPAMP_CSR_WRITES = (0x400103f0, 0x400103f4)  # Диагностические порты модели.
+PGA_SHIFT = 14
+PGA_MASK = 0x1f << PGA_SHIFT
+OPAMP_ROUTE_MASK = 0x16d  # OPAINTOEN, VM_SEL, VP_SEL, OPAEN.
+OPAMP_ADC_PGA = 0x145    # Внутренний ADC, PGA, VINP1, OPAMP включён.
+
 BLOCK_LEN = 128
 WINDOW = 64
 QUARANTINE = 2
@@ -32,7 +39,14 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr, rtt_addr, stop_frame):
+def pga_gains(csrs):
+    codes = tuple((csr & PGA_MASK) >> PGA_SHIFT for csr in csrs)
+    require(all(code <= 5 for code in codes), "неожиданный режим PGA_GAIN: {}".format(codes))
+    return tuple(2 << code for code in codes)
+
+
+def run_dma_loss(layout, rtt_addr, stop_frame):
+    tag_addr, tag_size, sequence_addr, i_addr, i_b_addr, frame_addr, frame_size = layout
     machine = monitor.Machine
     bus = machine.SystemBus
     nvic = machine["sysbus.nvic"]
@@ -76,13 +90,18 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr, rtt_addr, stop_frame
         require(actual_i == expected_i,
                 "I канала A {}, ожидалось {} для кадра #{}".format(actual_i, expected_i, sequence))
 
+    sine = [sin(2 * pi * k / BLOCK_LEN) for k in range(BLOCK_LEN)]
+    reference = [int(round(2047 * value)) for value in sine]
+
+    def stage_period(amplitudes):
+        a, b = ([int(round(amplitude * value)) for value in sine] for amplitude in amplitudes)
+        for k, (delta_a, delta_b) in enumerate(zip(a, b)):
+            word = (2048 + delta_a) | ((2048 + delta_b) << 16)
+            bus.WriteDoubleWord(DMA_INPUT + 4 * k, word)
+        return tuple(sum(delta * ref for delta, ref in zip(channel, reference)) for channel in (a, b))
+
     def stage_block(amplitude):
-        sine = [sin(2 * pi * k / BLOCK_LEN) for k in range(BLOCK_LEN)]
-        samples = [int(round(amplitude * value)) for value in sine]
-        for k, delta in enumerate(samples):
-            adc = 2048 + delta
-            bus.WriteDoubleWord(DMA_INPUT + 4 * k, adc | (adc << 16))
-        return sum(delta * int(round(2047 * value)) for delta, value in zip(samples, sine))
+        return stage_period((amplitude, amplitude))[0]
 
     def irq(ack, pending=0):
         nvic.SetPendingIRQ(IRQ)
@@ -190,9 +209,78 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr, rtt_addr, stop_frame
           "TE acknowledged, RTT stop, {} requests blocked; reset -> {} after {} + {} blocks)".format(
               first, recovered, first, first, QUARANTINE, WINDOW))
 
+    def read_csrs():
+        return tuple(bus.ReadDoubleWord(address) for address in OPAMP_CSR)
 
-def mc_run_dma_loss(tag, width, sequence, i, rtt, stop_frame):
+    def csr_writes():
+        return tuple(bus.ReadDoubleWord(address) for address in OPAMP_CSR_WRITES)
+
+    def stage_inputs(input_peaks):
+        # Уровни на входе выражены в отсчётах при единичном усилении.
+        # Каждая форма масштабируется по только что прочитанной паре CSR.
+        return stage_period(tuple(peak * gain for peak, gain in zip(input_peaks, pga_gains(read_csrs()))))
+
+    def record_pga_frame(sequence, expected_i, acquired_gains):
+        frame(sequence, expected_i[0])
+        i_b = BitConverter.ToInt32(bus.ReadBytes(i_b_addr, 4), 0)
+        require(i_b == expected_i[1], "кадр #{}: I канала B {}, ожидалось {}".format(
+            sequence, i_b, expected_i[1]))
+        data = "".join("{:02x}".format(int(byte)) for byte in bus.ReadBytes(frame_addr, frame_size))
+        # Хостовый GDB декодирует Rust-варианты и поля из этого снимка SRAM.
+        print("LVDT PGA FRAME {} {} {} {:.9f} {}".format(
+            sequence, acquired_gains[0], acquired_gains[1], expected_ratio, data))
+
+    monitor.Parse("machine Reset")
+    boot()
+    no_frame("перед сценарием PGA")
+    initial_csrs = read_csrs()
+    initial_gains = pga_gains(initial_csrs)
+    require(initial_gains == (2, 2) and csr_writes() == (1, 1)
+            and all(csr & OPAMP_ROUTE_MASK == OPAMP_ADC_PGA for csr in initial_csrs),
+            "неверная начальная настройка OPAMP1/2 CSR: {}".format(initial_csrs))
+
+    steady_peaks = (180, 100)
+    expected_ratio = float(steady_peaks[1] - steady_peaks[0]) / sum(steady_peaks)
+    weak_i = stage_inputs(steady_peaks)
+    for sequence in range(1, first + 1):
+        complete_half(HT if sequence % 2 else TC)
+        if sequence < first:
+            no_frame("слабый сигнал, блок {}".format(sequence))
+            require(read_csrs() == initial_csrs and csr_writes() == (1, 1),
+                    "CSR изменились до первого кадра, блок {}".format(sequence))
+
+    raised_csrs = read_csrs()
+    raised_gains = pga_gains(raised_csrs)
+    require(csr_writes() == (2, 2) and raised_gains == (4, 4)
+            and tuple(csr & ~PGA_MASK for csr in raised_csrs) ==
+            tuple(csr & ~PGA_MASK for csr in initial_csrs),
+            "в IRQ кадра #{} ожидалась одна запись новой ступени в каждый CSR".format(first))
+    record_pga_frame(first, weak_i, initial_gains)
+
+    def complete_at_raised_gain(sequence):
+        complete_half(HT if sequence % 2 else TC)
+        require(read_csrs() == raised_csrs and csr_writes() == (2, 2),
+                "лишняя запись OPAMP CSR, блок {}".format(sequence))
+
+    # У обоих переходных блоков обратный знак (B > A) и отличающиеся I
+    # обоих каналов. Попадание любого из них в окно меняет точную проекцию.
+    stage_inputs((60, 400))
+    transition_end = first + QUARANTINE
+    for sequence in range(first + 1, transition_end + 1):
+        complete_at_raised_gain(sequence)
+        frame(first, weak_i[0])
+
+    fresh_i = stage_inputs(steady_peaks)
+    next_frame = transition_end + WINDOW
+    for sequence in range(transition_end + 1, next_frame + 1):
+        complete_at_raised_gain(sequence)
+        if sequence < next_frame:
+            frame(first, weak_i[0])
+    record_pga_frame(next_frame, fresh_i, raised_gains)
+
+
+def mc_run_dma_loss(layout, rtt, stop_frame):
     try:
-        run_dma_loss(tag, width, sequence, i, rtt, stop_frame)
+        run_dma_loss(map(int, layout.split()), rtt, stop_frame)
     except AssertionError as error:
         print("LVDT DMA LOSS FAIL: {}".format(error))

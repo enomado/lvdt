@@ -175,8 +175,25 @@ i2c1: Memory.MappedMemory @ sysbus 0x40005400
     size: 0x400
 pwr: Memory.MappedMemory @ sysbus 0x40007000
     size: 0x400
-syscfg_opamp: Memory.MappedMemory @ sysbus 0x40010000
+syscfg_opamp: Python.PythonPeripheral @ sysbus 0x40010000
     size: 0x400
+    initable: true
+    script: '''
+if request.IsInit:
+    CSR = (0x300, 0x304)  # OPAMP1/2_CSR.
+    CSR_WRITES = (0x3f0, 0x3f4)  # Счётчики записей для сценария.
+    registers = {}
+    writes = dict.fromkeys(CSR_WRITES, 0)
+elif request.IsWrite:
+    offset = request.Offset
+    registers[offset] = request.Value
+    if offset in CSR:
+        counter = CSR_WRITES[CSR.index(offset)]
+        writes[counter] += 1
+elif request.IsRead:
+    offset = request.Offset
+    request.Value = writes.get(offset, registers.get(offset, 0))
+'''
 dmamux: Memory.MappedMemory @ sysbus 0x40020800
     size: 0x400
 flash_regs: Memory.MappedMemory @ sysbus 0x40022000
