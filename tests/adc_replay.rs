@@ -30,9 +30,9 @@ fn record(bytes: &mut Vec<u8>, blocks: std::ops::RangeInclusive<u32>, a: f64, b:
     }
 }
 
-fn replay(mode: &str, bytes: &[u8]) -> Output {
+fn replay(mode: &str, [gain_a, gain_b]: [&str; 2], bytes: &[u8]) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
-        .args(["adc-replay", mode, "4", "8", "-"])
+        .args(["adc-replay", mode, gain_a, gain_b, "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -65,19 +65,19 @@ fn midpoint_sign_null_gap_lost_reference_and_truncated_block() {
     record(&mut bytes, 143..=144, -200.0, 800.0);
     record(&mut bytes, 145..=208, 200.0, 800.0);
     record(&mut bytes, 209..=272, 0.0, 0.0);
-    record(&mut bytes, 273..=336, 200.0, 800.0);
+    record(&mut bytes, 273..=400, 200.0, 800.0);
     bytes.pop().unwrap();
 
-    let output = replay("midpoint-synthetic", &bytes);
+    let output = replay("midpoint-synthetic", ["4", "8"], &bytes);
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        stderr.contains("TruncatedBlock block=336 expected_bytes=512"),
+        stderr.contains("TruncatedBlock block=400 expected_bytes=512"),
         "{stderr}"
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<_> = stdout.lines().collect();
-    assert_eq!(lines.len(), 5, "{stdout}");
+    assert_eq!(lines.len(), 6, "{stdout}");
     assert_ratio(
         lines[0],
         "frame block=66 sequence=66 mode=Midpoint gain_a=4 gain_b=8 ratio=",
@@ -98,6 +98,11 @@ fn midpoint_sign_null_gap_lost_reference_and_truncated_block() {
         lines[4],
         "frame block=272 sequence=270 mode=Midpoint gain_a=4 gain_b=8 unavailable reason=Measurement(Input { channel: B, fault: LowFundamental })"
     );
+    assert_ratio(
+        lines[5],
+        "frame block=336 sequence=334 mode=Midpoint gain_a=4 gain_b=8 ratio=",
+        0.5,
+    );
 }
 
 #[test]
@@ -107,7 +112,7 @@ fn separate_uses_recorded_gains_without_agc_and_midpoint_reports_missing_profile
     record(&mut bytes, 67..=130, 400.0, 800.0);
     record(&mut bytes, 131..=194, 200.0, 800.0);
 
-    let output = replay("separate", &bytes);
+    let output = replay("separate", ["4", "8"], &bytes);
     assert!(output.status.success(), "{:?}", output);
     let stdout = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<_> = stdout.lines().collect();
@@ -124,7 +129,7 @@ fn separate_uses_recorded_gains_without_agc_and_midpoint_reports_missing_profile
         );
     }
 
-    let output = replay("midpoint", &bytes[..66 * (4 + LUT_LEN * 4)]);
+    let output = replay("midpoint", ["4", "8"], &bytes[..66 * (4 + LUT_LEN * 4)]);
     assert!(output.status.success(), "{:?}", output);
     assert_eq!(
         String::from_utf8(output.stdout).unwrap().trim_end(),
@@ -133,11 +138,44 @@ fn separate_uses_recorded_gains_without_agc_and_midpoint_reports_missing_profile
 }
 
 #[test]
+fn separate_withholds_weak_windows_and_publishes_fresh_zero() {
+    let mut bytes = Vec::new();
+    record(&mut bytes, 1..=66, 400.0, 800.0);
+    record(&mut bytes, 67..=130, 10.0, 800.0);
+    record(&mut bytes, 131..=194, 100.0, 100.0);
+    record(&mut bytes, 195..=258, 400.0, 400.0);
+
+    let output = replay("separate", ["64", "64"], &bytes);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert_ratio(
+        lines[0],
+        "frame block=66 sequence=66 mode=Separate gain_a=64 gain_b=64 ratio=",
+        1.0 / 3.0,
+    );
+    assert_eq!(
+        lines[1],
+        "frame block=130 sequence=130 mode=Separate gain_a=64 gain_b=64 unavailable reason=Measurement(Input { channel: A, fault: LowFundamental })"
+    );
+    assert_eq!(
+        lines[2],
+        "frame block=194 sequence=194 mode=Separate gain_a=64 gain_b=64 unavailable reason=Measurement(LowCombinedAmplitude)"
+    );
+    assert_ratio(
+        lines[3],
+        "frame block=258 sequence=258 mode=Separate gain_a=64 gain_b=64 ratio=",
+        0.0,
+    );
+}
+
+#[test]
 fn gap_at_end_discards_published_frame_and_partial_window() {
     let mut bytes = Vec::new();
     record(&mut bytes, 1..=70, 800.0, 800.0);
     record(&mut bytes, 72..=75, 200.0, 800.0);
-    let output = replay("separate", &bytes);
+    let output = replay("separate", ["4", "8"], &bytes);
     assert!(output.status.success(), "{:?}", output);
     let stdout = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<_> = stdout.lines().collect();
@@ -149,10 +187,10 @@ fn gap_at_end_discards_published_frame_and_partial_window() {
 
 #[test]
 fn empty_recording_truncated_number_and_duplicate_number_are_distinct() {
-    let output = replay("separate", &[]);
+    let output = replay("separate", ["4", "8"], &[]);
     assert!(output.status.success(), "{:?}", output);
     assert_eq!(output.stdout, b"unavailable reason=EmptyRecording\n");
-    let output = replay("separate", &[1, 0]);
+    let output = replay("separate", ["4", "8"], &[1, 0]);
     assert!(!output.status.success());
     assert!(
         String::from_utf8(output.stderr)
@@ -162,7 +200,7 @@ fn empty_recording_truncated_number_and_duplicate_number_are_distinct() {
     let mut bytes = Vec::new();
     record(&mut bytes, 1..=1, 800.0, 800.0);
     bytes.extend(1u32.to_le_bytes());
-    let output = replay("separate", &bytes);
+    let output = replay("separate", ["4", "8"], &bytes);
     assert!(!output.status.success());
     assert!(
         String::from_utf8(output.stderr)

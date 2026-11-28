@@ -8,14 +8,18 @@ use crate::agc::{
 use crate::iq::{
     Accumulator,
     DemodulatedSample,
+    REFERENCE_MAGNITUDE,
+    channel_quality,
     demodulate_block,
 };
+use crate::lut::IQ_AMPLITUDE;
 use crate::measurement::{
     AmplifiedMidpoint,
     DiagnosticEvidence,
+    ElectricalReading,
     ExcitationEvidence,
-    InputCalibration,
     InputChannel,
+    InputFault,
     MeasuredWindow,
     Measurement,
     MeasurementError,
@@ -25,13 +29,14 @@ use crate::measurement::{
     PhaseCalibration,
     Polarity,
     Readout,
-    RmsVolts,
     SensorIntegrity,
-    SeparateSecondaries,
-    SignalLimits,
-    VoltsPerAdcCount,
+    SeparateReading,
 };
 use crate::pga::PgaGain;
+use crate::readout_config::{
+    SEPARATE_VOLTS_PER_COUNT,
+    separate_readout,
+};
 use crate::sampling::{
     AdcSampleBuffer,
     DmaEvent,
@@ -103,8 +108,14 @@ pub enum ReadoutError {
 pub struct ReadoutFrame {
     pub mode:    ReadoutMode,
     pub window:  MeasuredWindow,
+    /// Shared decision for publishing a numerical reading from this window.
     pub reading: Result<Measurement, ReadoutError>,
 }
+
+// The original Position floor was 1e6 for the sum of gain-corrected IQ
+// magnitudes. Convert it to the nominal input scale of SeparateReading.
+const SEPARATE_MIN_COMBINED_PEAK: PeakVolts =
+    PeakVolts(1.0e6 * (SEPARATE_VOLTS_PER_COUNT.0 * (IQ_AMPLITUDE as f32 / REFERENCE_MAGNITUDE)));
 
 /// 64 coherent DMA periods (25.6 ms at 2.5 kHz excitation).
 pub const SMOOTHING_BLOCKS: u32 = 64;
@@ -131,26 +142,10 @@ pub struct Firmware {
 impl Firmware {
     pub fn new(blocks_per_window: u32, midpoint: Option<MidpointProfile>) -> Self {
         assert!(blocks_per_window > 0);
-        // Separate ratio cancels this common nominal ADC scale. These are not
-        // measured board voltages; no mechanical calibration is implied.
-        let input = |channel| {
-            InputCalibration::new(channel, VoltsPerAdcCount(3.3 / 4096.0), Polarity::Normal).unwrap()
-        };
-        let limits = SignalLimits::new(PeakVolts(0.000001), RmsVolts(3.3)).unwrap();
-        let separate = Readout::Separate(
-            SeparateSecondaries::new(
-                input(InputChannel::A),
-                input(InputChannel::B),
-                limits,
-                limits,
-                Polarity::Normal,
-            )
-            .unwrap(),
-        );
         Self {
             blocks_per_window,
             midpoint,
-            separate,
+            separate: separate_readout(),
             mode: ReadoutMode::Separate,
             accum: Accumulator::new(),
             agc: Agc::new(),
@@ -191,9 +186,13 @@ impl Firmware {
             }
         };
         let reading = readout.and_then(|config| {
-            config
+            let measurement = config
                 .measure(&window, evidence)
-                .map_err(ReadoutError::Measurement)
+                .map_err(ReadoutError::Measurement)?;
+            if let ElectricalReading::Separate(reading) = measurement.electrical {
+                qualify_separate(&window, reading)?;
+            }
+            Ok(measurement)
         });
         ReadoutFrame {
             mode: self.mode,
@@ -276,6 +275,33 @@ impl Firmware {
         }
         Some(frame)
     }
+}
+
+fn qualify_separate(window: &MeasuredWindow, reading: SeparateReading) -> Result<(), ReadoutError> {
+    let sample = &window.sample;
+    for (channel, iq, stats) in [
+        (InputChannel::A, sample.a, sample.stats_a),
+        (InputChannel::B, sample.b, sample.stats_b),
+    ] {
+        // The calibrated observation has already rejected clipping. Separate
+        // also requires a minimum ADC fundamental and relative signal purity.
+        let quality = channel_quality(iq, stats);
+        let fault = if quality.low_signal {
+            InputFault::LowFundamental
+        } else if quality.distortion {
+            InputFault::ExcessDistortion
+        } else {
+            continue;
+        };
+        return Err(ReadoutError::Measurement(MeasurementError::Input {
+            channel,
+            fault,
+        }));
+    }
+    if reading.first_peak.0 + reading.second_peak.0 <= SEPARATE_MIN_COMBINED_PEAK.0 {
+        return Err(ReadoutError::Measurement(MeasurementError::LowCombinedAmplitude));
+    }
+    Ok(())
 }
 
 /// Faults persist for the whole window; successful evidence must cover every

@@ -34,6 +34,7 @@ use lvdt::measurement::{
     InputCalibration,
     InputChannel,
     InputFault,
+    Measurement,
     MeasurementError,
     MidpointInputs,
     MidpointNormalization,
@@ -48,6 +49,7 @@ use lvdt::measurement::{
     VoltsPerAdcCount,
 };
 use lvdt::pga::PgaGain;
+use lvdt::readout_config::separate_readout;
 use lvdt::sampling::{
     AdcSampleBuffer,
     DmaEvent,
@@ -238,7 +240,10 @@ fn adc_words(
 }
 
 fn reading(frame: &ReadoutFrame) -> [f64; 2] {
-    let measurement = frame.reading.unwrap();
+    electrical_components(frame.reading.unwrap())
+}
+
+fn electrical_components(measurement: Measurement) -> [f64; 2] {
     assert!(!measurement.is_verified());
     match measurement.electrical {
         ElectricalReading::Separate(v) => [v.difference_over_sum.0 as f64, 0.],
@@ -314,8 +319,27 @@ fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergenc
             MidpointNormalization::ReferencePeakRatio,
         );
         let frame = result.frames.last().unwrap();
-        assert!(frame.reading.is_ok(), "{}: {:?}", case.name, frame.reading);
-        let actual = reading(frame);
+        let (top, bottom) = format_frame(frame, ScreenMode::Position);
+        let measurement = if case.name.starts_with("separate_nonlinear_") {
+            assert_eq!(
+                frame.reading,
+                Err(ReadoutError::Measurement(MeasurementError::Input {
+                    channel: InputChannel::A,
+                    fault:   InputFault::ExcessDistortion,
+                })),
+                "{}",
+                case.name
+            );
+            assert_eq!(top.as_str(), "POS    --  ");
+            // Keep checking the electrical projection of the distorted window
+            // against the same numerical oracle even though it cannot publish.
+            separate_readout().measure(&frame.window, UNKNOWN).unwrap()
+        } else {
+            frame
+                .reading
+                .unwrap_or_else(|error| panic!("{}: {error:?}", case.name))
+        };
+        let actual = electrical_components(measurement);
         for k in 0..2 {
             let error = (actual[k] - case.expected[k]).abs();
             maximum_error = maximum_error.max(error);
@@ -326,7 +350,6 @@ fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergenc
                 case.expected
             );
         }
-        let measurement = frame.reading.unwrap();
         let (a, b) = match measurement.electrical {
             ElectricalReading::Separate(v) => {
                 // Firmware's common nominal scale is intentional; cancel the
@@ -377,7 +400,6 @@ fn physical_waveforms_cover_both_readouts_wiring_phase_drive_load_and_convergenc
             case.peaks[1],
             peak_bound(r)
         );
-        let (top, bottom) = format_frame(frame, ScreenMode::Position);
         if case.mode == ReadoutMode::Midpoint {
             assert!(top.starts_with("MI?"));
             assert!(bottom.starts_with("MQ?"));

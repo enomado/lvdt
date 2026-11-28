@@ -183,6 +183,7 @@ fn measurement_error_line(error: MeasurementError) -> Line {
     match error {
         MeasurementError::NoExcitation => line("NO EXCIT"),
         MeasurementError::SensorFault => line("SENSOR FAULT"),
+        MeasurementError::LowCombinedAmplitude => line("LOW SUM"),
         MeasurementError::Input { channel, fault } => {
             let mut text = Line::new();
             write!(
@@ -196,6 +197,7 @@ fn measurement_error_line(error: MeasurementError) -> Line {
                     InputFault::Clipping => "CLIP",
                     InputFault::LowFundamental => "LOW",
                     InputFault::ExcessResidual => "RESIDUAL",
+                    InputFault::ExcessDistortion => "DISTORTION",
                     InputFault::InvalidStatistics => "BAD STATS",
                 }
             )
@@ -274,31 +276,9 @@ fn format_phase_line(label: char, symbol: char, gain: PgaGain, phase_mrad: f32) 
     buf
 }
 
-/// Возвращает амплитуду канала, скорректированную на PGA gain снятого окна — то
-/// есть «как если бы PGA не было». Это позволяет считать `(B−A)/(B+A)` в
-/// сравнимых единицах даже когда AGC поставил каналы на разные ступени.
-fn normalized_mag(iq: Iq, gain: PgaGain) -> f32 {
-    iq.magnitude() / gain.as_num() as f32
-}
-
 fn format_position(frame: &ReadoutFrame) -> (Line, Line) {
-    let demod = &frame.window.sample;
-    let (gain_a, gain_b) = (frame.window.gain_a, frame.window.gain_b);
-    let ma = normalized_mag(demod.a, gain_a);
-    let mb = normalized_mag(demod.b, gain_b);
-    let qa = channel_quality(demod.a, demod.stats_a);
-    let qb = channel_quality(demod.b, demod.stats_b);
-
-    // Если качество любого канала не OK или суммарная амплитуда слишком мала —
-    // не показываем красивую, но ложную позицию. Нижняя строка всё равно
-    // оставляет A/B qualifier, чтобы сразу видеть причину (`S`, `L`, `H`).
-    // Порог: каждая из mag_a/mag_b в норме ~ 1e8 при full‑scale, 1e6 — это
-    // уже глубокий low‑signal, считать положение бессмысленно.
-    let sum = ma + mb;
-    let reading = frame.reading.ok().filter(|_| qa.ok() && qb.ok() && sum > 1.0e6);
-
     let mut top = Line::new();
-    if let Some(measurement) = reading {
+    if let Ok(measurement) = frame.reading {
         let ElectricalReading::Separate(value) = measurement.electrical else {
             unreachable!("separate screen")
         };
@@ -314,17 +294,23 @@ fn format_position(frame: &ReadoutFrame) -> (Line, Line) {
     } else {
         let _ = write!(&mut top, "POS    --  ");
     }
+    if let Err(ReadoutError::Measurement(error @ MeasurementError::LowCombinedAmplitude)) = frame.reading {
+        return (top, measurement_error_line(error));
+    }
 
-    // Bot: краткий статус каналов — qualifier + gain без процента, чтобы
-    // понимать, валидна ли позиция вообще.
+    let window = &frame.window;
+    let demod = &window.sample;
+    let qa = channel_quality(demod.a, demod.stats_a);
+    let qb = channel_quality(demod.b, demod.stats_b);
+    // Краткая диагностика каналов в окне, из которого получен результат.
     let mut bot = Line::new();
     let _ = write!(
         &mut bot,
         "A{}x{:<2} B{}x{:<2}",
         qa.symbol(),
-        gain_a.as_num(),
+        window.gain_a.as_num(),
         qb.symbol(),
-        gain_b.as_num(),
+        window.gain_b.as_num(),
     );
     (top, bot)
 }
@@ -525,6 +511,21 @@ mod tests {
         let demod = crate::iq::DemodulatedSample::default();
         let (top, _) = position(&demod, PgaGain::X2, PgaGain::X2);
         assert_eq!(top.as_str(), "POS    --  ");
+    }
+
+    #[test]
+    fn position_reports_low_sum_at_high_gain() {
+        let block = SINE_LUT_I16.map(|sample| {
+            let adc = (ADC_MID_SCALE + i32::from(sample) / 20) as u16;
+            crate::iq::pack_dual_adc(adc, adc)
+        });
+        let demod = crate::iq::demodulate_block(&block, 0);
+        assert!(channel_quality(demod.a, demod.stats_a).ok());
+        assert!(channel_quality(demod.b, demod.stats_b).ok());
+        let (top, bot) = position(&demod, PgaGain::X64, PgaGain::X64);
+        assert_eq!((top.as_str(), bot.as_str()), ("POS    --  ", "LOW SUM"));
+        let (top, _) = position(&demod, PgaGain::X16, PgaGain::X16);
+        assert_eq!(top.as_str(), "POS?  +0.00%");
     }
 
     #[test]

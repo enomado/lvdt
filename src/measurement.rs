@@ -226,6 +226,7 @@ pub enum InputFault {
     Clipping,
     LowFundamental,
     ExcessResidual,
+    ExcessDistortion,
     InvalidStatistics,
 }
 
@@ -233,6 +234,7 @@ pub enum InputFault {
 pub enum MeasurementError {
     NoExcitation,
     SensorFault,
+    LowCombinedAmplitude,
     Input {
         channel: InputChannel,
         fault:   InputFault,
