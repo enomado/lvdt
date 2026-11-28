@@ -304,7 +304,7 @@ mod app {
     #[task(priority = 1, local = [button_pin, button_fsm], shared = [screen_mode, readout_mode, latest])]
     async fn button_poll(mut cx: button_poll::Context) {
         loop {
-            let now_ms = Mono::now().duration_since_epoch().to_millis() as u32;
+            let now_ms = Mono::now().duration_since_epoch().as_millis();
             // Active HIGH (см. doc на ButtonPin): K1 даёт PC13 = 3.3V,
             // pull-down держит idle LOW. `is_high` берёт &mut self в
             // embedded-hal 1.0 — `local` уже даёт &mut.

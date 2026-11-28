@@ -63,7 +63,7 @@
 - [ ] **PAC bring‑up readability.** Дробить длинное конфигурирование периферии на маленькие функции по этапам: clock/common config/calibration/sequences/DMA/start.
 
 ## Отложено
-- [ ] **USB CDC live stream.** Пока не нужен. `usb_cdc::format_sample` и зависимости оставлены как заготовка, но USB_LP IRQ task, очередь и `usb_writer` не являются ближайшей задачей.
+- [ ] **USB CDC live stream.** Форматтер `usb_cdc::format_sample` покрыт тестом. Для подключения потока нужно вернуть USB-зависимости и добавить задачи USB_LP и `usb_writer`.
 
 ## Открытые вопросы (из плана)
 
