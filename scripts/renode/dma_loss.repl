@@ -1,0 +1,117 @@
+flash: Memory.MappedMemory @ sysbus 0x08000000
+    size: 0x80000
+
+ram: Memory.MappedMemory @ sysbus 0x20000000
+    size: 0x20000
+
+cpu: CPU.CortexM @ sysbus
+    cpuType: "cortex-m4"
+    nvic: nvic
+    PerformanceInMips: 170
+
+nvic: IRQControllers.NVIC @ sysbus 0xE000E000
+    priorityMask: 0xF0
+    systickFrequency: 170000000
+    IRQ -> cpu@0
+
+bitband: Miscellaneous.BitBanding @ sysbus <0x42000000, +0x2000000>
+    peripheralBase: 0x40000000
+
+// Обычное хранение записей и мгновенные ответы на ожидания при старте.
+rcc: Python.PythonPeripheral @ sysbus 0x40021000
+    size: 0x400
+    initable: true
+    script: '''
+if request.IsInit:
+    registers = {}
+elif request.IsWrite:
+    registers[request.Offset] = request.Value
+elif request.IsRead:
+    offset = request.Offset
+    value = registers.get(offset, 0)
+    if offset == 0x00:  # CR: HSERDY и PLLRDY следуют за HSEON и PLLON.
+        enables = (1 << 16) | (1 << 24)
+        ready = enables << 1
+        value = (value & ~ready) | ((value & enables) << 1)
+    elif offset == 0x08:  # CFGR: SWS следует за SW.
+        value = (value & ~(3 << 2)) | ((value & 3) << 2)
+    elif offset == 0x98:  # CRRCR: HSI48RDY следует за HSI48ON.
+        value = (value & ~2) | ((value & 1) << 1)
+    request.Value = value
+'''
+
+adc: Python.PythonPeripheral @ sysbus 0x50000000
+    size: 0x400
+    initable: true
+    script: '''
+if request.IsInit:
+    registers = {}
+elif request.IsWrite:
+    offset = request.Offset
+    value = request.Value
+    if offset in (0x08, 0x108):  # ADC1/2 CR: ADCAL завершается сразу.
+        if value & 1 and not registers.get(offset, 0) & 1:
+            registers[offset - 8] = 1  # ADEN поднимает ADRDY.
+        value &= ~(1 << 31)
+    elif offset in (0x00, 0x100):  # ADC1/2 ISR: W1C.
+        value = registers.get(offset, 0) & ~value
+    registers[offset] = value
+elif request.IsRead:
+    request.Value = registers.get(request.Offset, 0)
+'''
+
+dma: Python.PythonPeripheral @ sysbus 0x40020000
+    size: 0x400
+    initable: true
+    script: '''
+if request.IsInit:
+    ISR, IFCR, CCR2, CNDTR2 = 0x00, 0x04, 0x1c, 0x20
+    TC, HT = 0x20, 0x40
+    INJECT = 0x100
+    LATE_TC = 1 << 8
+    registers = {}
+    late_tc = False
+    reload_count = 0
+elif request.IsWrite:
+    offset = request.Offset
+    value = request.Value
+    if offset == INJECT:  # Порт сценария, за пределами регистров DMA1.
+        late_tc = bool(value & LATE_TC)
+        registers[ISR] = value & (HT | TC)
+    else:
+        registers[offset] = value
+        if offset == IFCR:
+            # W1C для обоих каналов, включая групповой сброс при настройке.
+            clear = value | (0x0f if value & 1 else 0) | (0xf0 if value & 0x10 else 0)
+            registers[ISR] = registers.get(ISR, 0) & ~clear
+        elif offset == CNDTR2 and not registers.get(CCR2, 0) & 1:
+            reload_count = value
+elif request.IsRead:
+    offset = request.Offset
+    request.Value = registers.get(offset, 0)
+    if offset == ISR and late_tc:
+        # Возвращаем HT. К записи IFCR DMA уже завершил вторую половину.
+        late_tc = False
+        registers[ISR] |= TC
+        registers[CNDTR2] = reload_count
+'''
+
+// Периферия, для которой при старте достаточно чтения своих записей.
+tim6: Memory.MappedMemory @ sysbus 0x40001000
+    size: 0x400
+i2c1: Memory.MappedMemory @ sysbus 0x40005400
+    size: 0x400
+pwr: Memory.MappedMemory @ sysbus 0x40007000
+    size: 0x400
+syscfg_opamp: Memory.MappedMemory @ sysbus 0x40010000
+    size: 0x400
+dmamux: Memory.MappedMemory @ sysbus 0x40020800
+    size: 0x400
+flash_regs: Memory.MappedMemory @ sysbus 0x40022000
+    size: 0x400
+gpio_abc: Memory.MappedMemory @ sysbus 0x48000000
+    size: 0xC00
+dac1: Memory.MappedMemory @ sysbus 0x50000800
+    size: 0x400
+dbgmcu: Memory.MappedMemory @ sysbus 0xe0042000
+    size: 0x400
