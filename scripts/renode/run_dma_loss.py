@@ -39,7 +39,7 @@ print(*discriminant(latest), member(sample, "sequence")[0], member(sample, "a", 
 
 # Rust DWARF описывает упаковку Result и ElectricalReading в том же ELF.
 # Имена вариантов проверяются по активному варианту в выводе GDB.
-GDB_PGA_FRAMES = """
+GDB_FRAMES = """
 ty = gdb.lookup_type("lvdt::firmware::ReadoutFrame")
 # Option может переиспользовать хвостовой padding ReadoutFrame.
 fields_end = max(field.bitpos // 8 + field.type.sizeof for field in ty.fields())
@@ -186,30 +186,33 @@ def main():
 
     dma_pass = "LVDT DMA LOSS PASS"
     passed = records(dma_pass)
+    lap_dumps = records("LVDT DMA LAP FRAME ")
     dumps = records("LVDT PGA FRAME ")
     replay_dumps = records("LVDT PGA REPLAY FRAME ")
     adc_prefix = "LVDT ADC BLOCK "
-    if (result.returncode or len(passed) != 1 or len(dumps) != 2 or len(replay_dumps) != 2
+    if (result.returncode or len(passed) != 1 or len(lap_dumps) != 1
+            or len(dumps) != 2 or len(replay_dumps) != 2
             or any("LVDT DMA LOSS FAIL" in line for line in lines)):
         print("\n".join(line for line in lines if not line.startswith(adc_prefix)))
         raise SystemExit("Сценарий ADC/DMA в Renode не прошёл")
     replay_frames = decode_frame_dumps(replay_dumps)
-    frames = decode_frame_dumps(dumps) + replay_frames
-    check_frames = f"frames = {frames!r}\n" + GDB_PGA_FRAMES
+    frames = decode_frame_dumps(lap_dumps + dumps) + replay_frames
+    check_frames = f"frames = {frames!r}\n" + GDB_FRAMES
     checked = subprocess.check_output([
         *debugger, "-ex", "set language rust",
         "-ex", f"python exec({check_frames!r})",
     ], cwd=root, text=True, timeout=30).splitlines()
     print(dma_pass + passed[0])
-    print(f"LVDT PGA PASS ({checked[0]} -> {checked[1]})")
+    print(f"LVDT DMA LAP PASS ({checked[0]})")
+    print(f"LVDT PGA PASS ({checked[1]} -> {checked[2]})")
 
     first_missing = replay_frames[0][0] + 1
     capture = capture_adc(records(adc_prefix), first_missing, replay_frames[-1][0])
     host = build_lvdt(root, "host-tuple")
-    gap = check_replay(host, capture, first_missing, checked[2:])
+    gap = check_replay(host, capture, first_missing, checked[3:])
     if args.capture is not None:
         args.capture.write_bytes(capture)
-    print(f"LVDT PGA REPLAY PASS ({gap}; {checked[3]})")
+    print(f"LVDT PGA REPLAY PASS ({gap}; {checked[-1]})")
 
 
 if __name__ == "__main__":

@@ -124,6 +124,18 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
         bus.WriteDoubleWord(DMA_INJECT, flag)
         irq(flag)
 
+    def irq_during_copy(ack, transfers, pending=0):
+        # Чтение из середины первой половины между проверками CNDTR2.
+        watch_addr = ring + 4 * (BLOCK_LEN // 2)
+        commands = "; ".join("bus.WriteDoubleWord({}, {})".format(DMA_INJECT, transfer)
+                             for transfer in transfers)
+        monitor.Parse('sysbus AddWatchpointHook {} DoubleWord Read '
+                      '"bus = cpu.GetMachine().SystemBus; {}"'.format(watch_addr, commands))
+        try:
+            irq(ack, pending)
+        finally:
+            bus.RemoveAllWatchpointHooks(watch_addr)
+
     old_i = stage_block(1024)
     first = QUARANTINE + WINDOW
     before_loss = first + PARTIAL
@@ -163,15 +175,9 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
     before_te = bus.ReadDoubleWord(rtt_write)
     require(0 < before_te < rtt_size, "RTT не записал стартовые сообщения")
 
-    # Следующая готовая половина — первая. Watchpoint срабатывает на чтении
-    # из её середины, между двумя чтениями CNDTR2 в обработчике.
-    watch_addr = ring + 4 * (BLOCK_LEN // 2)
-    monitor.Parse('sysbus AddWatchpointHook {} DoubleWord Read "'
-                  'cpu.GetMachine().SystemBus.WriteDoubleWord({}, {})"'.format(
-                      watch_addr, DMA_INJECT, TE))
+    # Следующая готовая половина — первая.
     bus.WriteDoubleWord(DMA_INJECT, HT)
-    irq(TE)
-    bus.RemoveAllWatchpointHooks(watch_addr)
+    irq_during_copy(TE, (TE,))
     stopped_ccr = bus.ReadDoubleWord(DMA1_CCR2)
     require(stopped_ccr & EN == 0, "TE не отключил DMA1_CH2")
     no_frame("TE при копировании")
@@ -199,7 +205,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
 
     monitor.Parse("machine Reset")
     require(bus.ReadDoubleWord(DMA1_CCR2) == 0, "сброс не очистил CCR2")
-    boot(bus)
+    ring = boot(bus)
     no_frame("после сброса")
     stage_block(-1024)
     for k in range(1, QUARANTINE + 1):
@@ -230,7 +236,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
     def read_hex(address, size):
         return BitConverter.ToString(bus.ReadBytes(address, size)).replace("-", "")
 
-    def record_pga_frame(prefix, block, sequence, expected_i, acquired_gains, expected_ratio):
+    def record_frame(prefix, block, sequence, expected_i, acquired_gains, expected_ratio):
         frame(sequence, expected_i[0])
         i_b = BitConverter.ToInt32(bus.ReadBytes(i_b_addr, 4), 0)
         require(i_b == expected_i[1], "кадр #{}: I канала B {}, ожидалось {}".format(
@@ -239,6 +245,38 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
         print("{} {} {} {} {} {:.9f} {}".format(
             prefix, block, sequence, acquired_gains[0], acquired_gains[1],
             expected_ratio, read_hex(frame_addr, frame_size)))
+
+    for block in range(first + 1, before_loss + 1):
+        complete_half(HT if block % 2 else TC)
+    frame(first, reset_i)
+
+    bus.WriteDoubleWord(DMA_INJECT, HT)
+    lap_start = bus.ReadDoubleWord(DMA1_CNDTR2)
+    require(lap_start == BLOCK_LEN, "неверный CNDTR2 перед полным оборотом")
+    # TC завершает вторую половину и перезагружает CNDTR2. Следующий HT
+    # перезаписывает копируемую половину и возвращает исходный CNDTR2.
+    stage_block(-1024)
+    irq_during_copy(HT, (TC, HT), pending=HT | TC)
+    require(bus.ReadDoubleWord(DMA1_CNDTR2) == lap_start,
+            "полный оборот не вернул исходный CNDTR2")
+    require(bus.ReadDoubleWord(DMA1_CCR2) & EN, "первый IRQ отключил DMA после оборота")
+    no_frame("полный оборот при копировании")
+
+    irq(HT | TC)
+    require(bus.ReadDoubleWord(DMA1_CCR2) & EN, "подтверждение HT и TC отключило DMA")
+    no_frame("отдельный IRQ с HT и TC")
+
+    # Ни копия, ни оба блока оборота не приняты. Следующие TC и HT
+    # несут карантинный сигнал с I противоположного знака.
+    for k in range(QUARANTINE):
+        complete_half(TC if k % 2 == 0 else HT)
+        no_frame("карантин после полного оборота, блок {}".format(k + 1))
+    fresh_i = stage_period(bus, (768, 1280))
+    for k in range(WINDOW):
+        complete_half(TC if k % 2 == 0 else HT)
+        if k + 1 < WINDOW:
+            no_frame("окно после полного оборота, блок {}".format(k + 1))
+    record_frame("LVDT DMA LAP FRAME", recovered + 3, recovered, fresh_i, (2, 2), 0.25)
 
     def run_pga_scenario(lose_transition):
         monitor.Parse("machine Reset")
@@ -283,7 +321,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
                 tuple(csr & ~PGA_MASK for csr in initial_csrs),
                 "в IRQ кадра #{} ожидалась одна запись новой ступени в каждый CSR".format(first))
         prefix = "LVDT PGA REPLAY FRAME" if lose_transition else "LVDT PGA FRAME"
-        record_pga_frame(prefix, first, first, weak_i, initial_gains, expected_ratio)
+        record_frame(prefix, first, first, weak_i, initial_gains, expected_ratio)
 
         # У переходных и карантинных блоков I обоих каналов отличаются от
         # свежего сигнала. Их попадание в окно изменит точную проекцию.
@@ -309,7 +347,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
                     no_frame("восстановление после потери, блок {}".format(block))
                 else:
                     frame(first, weak_i[0])
-        record_pga_frame(prefix, next_frame, next_frame - lost, fresh_i, raised_gains, expected_ratio)
+        record_frame(prefix, next_frame, next_frame - lost, fresh_i, raised_gains, expected_ratio)
 
     run_pga_scenario(lose_transition=False)
     run_pga_scenario(lose_transition=True)
