@@ -402,6 +402,7 @@ dependencies = [
  "cortex-m-semihosting",
  "defmt 1.2.0",
  "defmt-rtt",
+ "display-interface",
  "embedded-graphics",
  "embedded-hal 1.0.0",
  "heapless",

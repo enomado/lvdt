@@ -22,10 +22,10 @@ mod app {
         ButtonAction,
         ButtonFsm,
     };
+    use lvdt::display::oled::arm::BoardOled;
     use lvdt::display::{
-        self,
-        MyDisplay,
         ScreenMode,
+        oled,
     };
     use lvdt::excitation::{
         self,
@@ -82,8 +82,12 @@ mod app {
     /// относительно одиночного блока. Экран читает `latest` каждые 50 мс.
     const SMOOTHING_BLOCKS: u32 = 64;
 
+    const OLED_POWER_SETTLE_MS: u32 = 100;
+    const OLED_FRAME_INTERVAL_MS: u32 = 50;
+    const OLED_RETRY_INTERVAL_MS: u32 = 250;
+
     /// Шаг опроса USER‑кнопки. 8 мс — половина DEBOUNCE_MS=15, ловим
-    /// фронты надёжно, при этом CPU‑нагрузка нулевая (priority=1, async).
+    /// фронты надёжно. Опрос прерывает блокирующую передачу кадра OLED.
     const BUTTON_POLL_MS: u32 = 8;
 
     /// Кнопка USER (K1) на WeAct STM32G47xCxTx Core Board V1.0 — PC13.
@@ -96,7 +100,7 @@ mod app {
     type ButtonPin = PC13<Input>;
 
     struct UiPeripherals {
-        display:    MyDisplay,
+        display:    BoardOled,
         button_pin: ButtonPin,
     }
 
@@ -119,7 +123,7 @@ mod app {
         _excitation: Excitation,
         _sampling:   Sampling,
         _dma1:       DMA1,
-        display:     MyDisplay,
+        display:     BoardOled,
         firmware:    Firmware,
         pga:         Pga,
         button_pin:  ButtonPin,
@@ -188,7 +192,7 @@ mod app {
 
         let sda = gpiob.pb9.into_alternate_open_drain();
         let scl = gpioa.pa15.into_alternate_open_drain();
-        let display = display::init(i2c1, sda, scl, rcc);
+        let display = oled::arm::configure(i2c1, sda, scl, rcc);
 
         // USER button K1 = PC13, active HIGH (см. WeAct G474 V1.0 schematic):
         // K1 замыкает PC13 через R4=330Ω на 3.3V, внешнего pull-down нет.
@@ -283,6 +287,8 @@ mod app {
 
     #[task(priority = 1, local = [display], shared = [latest, readout_mode, screen_mode])]
     async fn refresh_display(mut cx: refresh_display::Context) {
+        // Give the SSD1306 time to power up while acquisition and UI run.
+        Mono::delay(OLED_POWER_SETTLE_MS.millis()).await;
         loop {
             let (snapshot, selected, mode) = (
                 &mut cx.shared.latest,
@@ -290,10 +296,18 @@ mod app {
                 &mut cx.shared.screen_mode,
             )
                 .lock(|l, g, m| (*l, *g, *m));
-            cx.local.display.clear_buffer();
-            let _ = display::render(cx.local.display, snapshot.as_ref(), selected, mode);
-            let _ = cx.local.display.flush();
-            Mono::delay(50.millis()).await;
+            // Release the shared resources before rendering or touching I²C.
+            let delay_ms = if cx
+                .local
+                .display
+                .refresh(snapshot.as_ref(), selected, mode)
+                .is_ok()
+            {
+                OLED_FRAME_INTERVAL_MS
+            } else {
+                OLED_RETRY_INTERVAL_MS
+            };
+            Mono::delay(delay_ms.millis()).await;
         }
     }
 
@@ -310,7 +324,7 @@ mod app {
     ///
     /// Любой нераспознанный набор кликов (SSS, LS, ...) тихо отбрасывается
     /// `ButtonFsm::decode` после `INTERCLICK_GAP_MS` без нового нажатия.
-    #[task(priority = 1, local = [button_pin, button_fsm], shared = [screen_mode, readout_mode, latest])]
+    #[task(priority = 2, local = [button_pin, button_fsm], shared = [screen_mode, readout_mode, latest])]
     async fn button_poll(mut cx: button_poll::Context) {
         loop {
             let now_ms = Mono::now().duration_since_epoch().as_millis();

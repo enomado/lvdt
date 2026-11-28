@@ -13,6 +13,7 @@ profont = "0.7"
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 defmt = "1"
 defmt-rtt = "1"
+display-interface = "0.5"
 embedded-hal = "1.0"
 panic-probe = { version = "1", features = ["print-defmt"] }
 rtic = { version = "2.3", features = ["thumbv7-backend"] }
@@ -23,6 +24,11 @@ stm32g4xx-hal = { version = "0.1.0", default-features = false, features = ["stm3
 [target.'cfg(target_arch = "arm")'.dev-dependencies]
 cortex-m-rt = "0.7"
 cortex-m-semihosting = "0.6"
+
+[target.'cfg(not(target_arch = "arm"))'.dev-dependencies]
+display-interface = "0.5"
+embedded-hal = "1.0"
+ssd1306 = "0.10"
 
 [profile.dev]
 codegen-units = 1

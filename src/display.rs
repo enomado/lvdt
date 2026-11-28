@@ -32,6 +32,9 @@ use crate::measurement::{
 };
 use crate::pga::PgaGain;
 
+#[cfg(any(target_arch = "arm", test))]
+pub mod oled;
+
 /// Режим экрана. Переключается одной USER‑кнопкой по «фонарным» паттернам:
 /// short → Status (по умолчанию), double‑short → Phase, long → Position,
 /// long+short+short → Raw debug. LL отдельно меняет способ съёма в main.rs.
@@ -371,77 +374,6 @@ fn format_raw_line(label: char, iq: Iq, stats: ChannelStats) -> Line {
     };
     let _ = write!(&mut buf, "{}S{:0>3} ~{:>4.1}%", label, sat, sine_pct);
     buf
-}
-
-#[cfg(target_arch = "arm")]
-pub use arm::{
-    MyDisplay,
-    init,
-};
-
-#[cfg(target_arch = "arm")]
-mod arm {
-    use ssd1306::mode::BufferedGraphicsMode;
-    use ssd1306::prelude::*;
-    use ssd1306::rotation::DisplayRotation;
-    use ssd1306::size::DisplaySize128x32;
-    use ssd1306::{
-        I2CDisplayInterface,
-        Ssd1306,
-    };
-    use stm32g4xx_hal::gpio::gpioa::PA15;
-    use stm32g4xx_hal::gpio::gpiob::PB9;
-    use stm32g4xx_hal::gpio::{
-        Alternate,
-        OpenDrain,
-    };
-    use stm32g4xx_hal::i2c::{
-        I2c,
-        I2cExt as _,
-    };
-    use stm32g4xx_hal::pac::I2C1;
-    use stm32g4xx_hal::rcc::Rcc;
-    use stm32g4xx_hal::time::RateExtU32 as _;
-
-    const OLED_POWER_SETTLE_CYCLES: u32 = crate::clocks::CLOCK_PLAN.sysclk_hz / 10; // 100 ms
-    const OLED_RETRY_DELAY_CYCLES: u32 = crate::clocks::CLOCK_PLAN.sysclk_hz / 20; // 50 ms
-    const OLED_INIT_ATTEMPTS: usize = 5;
-
-    // SCL=PA15 (НЕ PB8!). PB8 = BOOT0 sample pin на STM32G474 LQFP48 с
-    // дефолтными option bytes (nSWBOOT0=1): pull-up на SCL держит BOOT0 high
-    // при reset, чип уходит в системный bootloader и наша прошивка не стартует.
-    pub type Sda = PB9<Alternate<4, OpenDrain>>;
-    pub type Scl = PA15<Alternate<4, OpenDrain>>;
-
-    pub type MyDisplay = Ssd1306<
-        I2CInterface<I2c<I2C1, Sda, Scl>>,
-        DisplaySize128x32,
-        BufferedGraphicsMode<DisplaySize128x32>,
-    >;
-
-    pub fn init(i2c1: I2C1, sda: Sda, scl: Scl, rcc: &mut Rcc) -> MyDisplay {
-        let i2c = i2c1.i2c((sda, scl), 400_u32.kHz(), rcc);
-        let interface = I2CDisplayInterface::new(i2c);
-        let mut display = Ssd1306::new(interface, DisplaySize128x32, DisplayRotation::Rotate0)
-            .into_buffered_graphics_mode();
-
-        // SSD1306 modules can be slow to acknowledge I2C immediately after a
-        // cold power ramp. Do not let an optional display NACK turn into a
-        // boot-stopping panic; manual reset after power-up used to mask this.
-        cortex_m::asm::delay(OLED_POWER_SETTLE_CYCLES);
-        let mut initialized = false;
-        for _ in 0..OLED_INIT_ATTEMPTS {
-            if display.init().is_ok() {
-                initialized = true;
-                break;
-            }
-            cortex_m::asm::delay(OLED_RETRY_DELAY_CYCLES);
-        }
-        if initialized {
-            let _ = display.set_brightness(Brightness::DIM);
-        }
-        display
-    }
 }
 
 #[cfg(test)]
