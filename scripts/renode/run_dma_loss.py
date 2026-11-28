@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Собирает штатный ARM ELF и проверяет потерю окна и остановку DMA в Renode."""
+"""Собирает штатный ARM ELF и проверяет запуск, потерю окна и остановку DMA в Renode."""
 import json
 import os
 from pathlib import Path
@@ -101,7 +101,7 @@ def main():
     passed = [line for line in lines if line.startswith("LVDT DMA LOSS PASS")]
     if result.returncode or len(passed) != 1 or any("LVDT DMA LOSS FAIL" in line for line in lines):
         print(result.stdout)
-        raise SystemExit("Сценарий потери DMA в Renode не прошёл")
+        raise SystemExit("Сценарий ADC/DMA в Renode не прошёл")
     print(passed[0])
 
 

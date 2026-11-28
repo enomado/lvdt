@@ -4,6 +4,11 @@ from math import pi, sin
 
 from System import BitConverter
 
+ADC1_CR = 0x50000008
+ADSTART = 1 << 2
+ADC_STARTUP_FAULTS = 0x500003fc  # Диагностический порт модели.
+STARTUP_STAGES = ("ADC12_CCR", "ADCAL", "ADEN до конца ADCAL", "ADSTART", "DMA до ADSTART")
+
 DMA1_ISR = 0x40020000
 DMA1_IFCR = DMA1_ISR + 0x04
 DMA1_CCR2 = DMA1_ISR + 0x1c
@@ -40,6 +45,10 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr, rtt_addr, stop_frame
         bus.WriteDoubleWord(0x40007000, 0x0200)  # CR1.VOS = Range1
         bus.WriteDoubleWord(0x40007080, 0x0100)  # CR5.R1MODE = normal
         run_for("0.002")
+        faults = bus.ReadDoubleWord(ADC_STARTUP_FAULTS)
+        require(faults == 0, "нарушен порядок или настройка запуска: " + ", ".join(
+            stage for bit, stage in enumerate(STARTUP_STAGES) if faults & (1 << bit)))
+        require(bus.ReadDoubleWord(ADC1_CR) & ADSTART, "ADC1 не ждёт TIM6_TRGO")
         require((bus.ReadDoubleWord(DMA1_CCR2) & 0xf) == 0xf, "DMA1_CH2 не взведён")
         require(bus.ReadDoubleWord(DMA1_CNDTR2) == 2 * BLOCK_LEN, "неверный размер кольца DMA")
         require(bus.ReadDoubleWord(DMA1_ISR) == 0, "при запуске остались флаги DMA")
@@ -177,7 +186,7 @@ def run_dma_loss(tag_addr, tag_size, sequence_addr, i_addr, rtt_addr, stop_frame
             no_frame("окно после сброса, блок {}".format(k))
     frame(first, reset_i)
 
-    print("LVDT DMA LOSS PASS ({} -> {}, TC preserved; "
+    print("LVDT DMA LOSS PASS (ADCAL -> ADEN, DMA armed before ADSTART; {} -> {}, TC preserved; "
           "TE acknowledged, RTT stop, {} requests blocked; reset -> {} after {} + {} blocks)".format(
               first, recovered, first, first, QUARANTINE, WINDOW))
 

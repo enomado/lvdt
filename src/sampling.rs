@@ -80,22 +80,24 @@ mod arm {
     }
 
     pub fn configure(
-        adc1_own: ADC1,
-        adc2_own: ADC2,
-        _common: ADC12_COMMON,
-        _dma1: &mut DMA1,
+        adc1: ADC1,
+        adc2: ADC2,
+        common: ADC12_COMMON,
+        dma1: &mut DMA1,
         _rcc: &mut Rcc,
     ) -> Sampling {
         enable_adc12_clock();
-        configure_common_adc();
-        bring_up_adc_pair();
-        configure_regular_sequences();
-        configure_adc_dma_from_common_cdr();
-        start_adc_pair();
+        configure_common_adc(&common);
+        enable_adc_regulators(&adc1, &adc2);
+        calibrate_adc_pair(&adc1, &adc2);
+        enable_adc_pair(&adc1, &adc2);
+        configure_regular_sequences(&adc1, &adc2);
+        arm_adc_dma(dma1, &common);
+        arm_adc_trigger(&adc1);
 
         Sampling {
-            _adc1: adc1_own,
-            _adc2: adc2_own,
+            _adc1: adc1,
+            _adc2: adc2,
         }
     }
 
@@ -109,11 +111,10 @@ mod arm {
         // внешних пинах ADC ничего нет.
     }
 
-    fn configure_common_adc() {
+    fn configure_common_adc(common: &ADC12_COMMON) {
         // Common clock + multi-ADC config — must be written while ADEN=0 on both.
         // CKMODE = HCLK/4 sync (42.5 MHz @ SYSCLK 170).
         // DUAL = regular simultaneous only, MDMA = 12/10-bit, DMACFG = circular.
-        let common = unsafe { &*ADC12_COMMON::ptr() };
         common.ccr().modify(|_, w| {
             w.ckmode().sync_div4();
             w.dual().dual_r();
@@ -122,19 +123,17 @@ mod arm {
         });
     }
 
-    fn bring_up_adc_pair() {
-        let adc1 = unsafe { &*ADC1::ptr() };
-        let adc2 = unsafe { &*ADC2::ptr() };
-
-        // Bring up regulator on both ADCs.
+    fn enable_adc_regulators(adc1: &ADC1, adc2: &ADC2) {
         adc1.cr().modify(|_, w| w.deeppwd().clear_bit());
         adc2.cr().modify(|_, w| w.deeppwd().clear_bit());
         adc1.cr().modify(|_, w| w.advregen().set_bit());
         adc2.cr().modify(|_, w| w.advregen().set_bit());
         // T_ADCVREG_STUP ≈ 20 µs; pad to ~47 µs at 170 MHz.
         cortex_m::asm::delay(8000);
+    }
 
-        // Single-ended calibration on both.
+    fn calibrate_adc_pair(adc1: &ADC1, adc2: &ADC2) {
+        // Single-ended calibration with both ADCs disabled.
         adc1.cr().modify(|_, w| w.adcaldif().clear_bit());
         adc2.cr().modify(|_, w| w.adcaldif().clear_bit());
         adc1.cr().modify(|_, w| w.adcal().set_bit());
@@ -143,8 +142,9 @@ mod arm {
         while adc2.cr().read().adcal().bit_is_set() {}
         // RM0440: ≥ 4 ADC clock cycles after ADCAL clears before ADEN.
         cortex_m::asm::delay(64);
+    }
 
-        // Enable both.
+    fn enable_adc_pair(adc1: &ADC1, adc2: &ADC2) {
         adc1.isr().write(|w| w.adrdy().clear_bit_by_one());
         adc2.isr().write(|w| w.adrdy().clear_bit_by_one());
         adc1.cr().modify(|_, w| w.aden().set_bit());
@@ -155,10 +155,7 @@ mod arm {
         adc2.isr().write(|w| w.adrdy().clear_bit_by_one());
     }
 
-    fn configure_regular_sequences() {
-        let adc1 = unsafe { &*ADC1::ptr() };
-        let adc2 = unsafe { &*ADC2::ptr() };
-
+    fn configure_regular_sequences(adc1: &ADC1, adc2: &ADC2) {
         // Regular sequence. Каналы внутренние:
         //   ADC1_IN13 ← OPAMP1_OUT (канал A, вход PA3 через PGA)
         //   ADC2_IN16 ← OPAMP2_OUT (канал B, вход PB14 через PGA)
@@ -193,12 +190,10 @@ mod arm {
         });
     }
 
-    fn configure_adc_dma_from_common_cdr() {
+    fn arm_adc_dma(dma: &DMA1, common: &ADC12_COMMON) {
         // DMA1 channel 2 (index 1): ADC12_COMMON.CDR (32-bit) → ADC_BUFFER,
         // circular, word. HT completes the first LUT_LEN block, TC the second.
         // CDR layout in 12/10-bit dual mode: master in [11:0], slave in [27:16].
-        let common = unsafe { &*ADC12_COMMON::ptr() };
-        let dma = unsafe { &*DMA1::ptr() };
         let mux = unsafe { &*DMAMUX::ptr() };
         let ch = dma.ch(1);
 
@@ -233,10 +228,9 @@ mod arm {
         ch.cr().modify(|_, w| w.en().set_bit());
     }
 
-    fn start_adc_pair() {
-        let adc1 = unsafe { &*ADC1::ptr() };
-
-        // Arm master; slave follows via dual-sync.
+    fn arm_adc_trigger(adc1: &ADC1) {
+        // TIM6 is already running, so the next TRGO can arrive as soon as
+        // the master is armed. The slave follows through dual sync.
         adc1.cr().modify(|_, w| w.adstart().set_bit());
     }
 

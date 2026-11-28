@@ -60,7 +60,7 @@
 - [x] **DMA buffer safety.** ADC DMA пишет в двойной circular buffer `2×LUT_LEN`; `HTIF` отдаёт первую стабильную половину, `TCIF` — вторую. `snapshot(block)` больше не копирует live‑половину, в которую прямо сейчас пишет DMA.
 - [x] **Host‑testable AGC tick + связка A/B.** `agc::tick` вынесен из ARM‑only кода, тестируется через mock PGA и держит A/B на общей ступени: down при hot/clipping любого канала, up только когда оба weak.
 - [ ] **Документация.** Держать README/PROGRESS синхронными с текущими pinmap, форматами строк, postponed USB и проверенным поведением на железе.
-- [ ] **PAC bring‑up readability.** Дробить длинное конфигурирование периферии на маленькие функции по этапам: clock/common config/calibration/sequences/DMA/start.
+- [x] **PAC bring‑up readability.** Настройка ADC разделена на тактирование, общую конфигурацию, стабилизацию питания, калибровку, разрешение ADC, последовательности, взведение DMA и запуск. Порядок и первый кадр №66 проверены на штатном ELF в Renode. [Результаты и проверки](docs/PLAN_refresh_2026-11-28.md#очередь-исполнения).
 
 ## Отложено
 - [ ] **USB CDC live stream.** Форматтер `usb_cdc::format_sample` покрыт тестом. Для подключения потока нужно вернуть USB-зависимости и добавить задачи USB_LP и `usb_writer`.
