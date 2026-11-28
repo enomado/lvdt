@@ -8,6 +8,7 @@ use crate::agc::{
 use crate::iq::{
     Accumulator,
     DemodulatedSample,
+    demodulate_block,
 };
 use crate::measurement::{
     AmplifiedMidpoint,
@@ -31,6 +32,10 @@ use crate::measurement::{
     VoltsPerAdcCount,
 };
 use crate::pga::PgaGain;
+use crate::sampling::{
+    AdcSampleBuffer,
+    DmaEvent,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReadoutMode {
@@ -103,7 +108,7 @@ pub struct ReadoutFrame {
 
 /// Two blocks cover the half-buffer already in flight when PGA is written and
 /// a possibly pending completed half. This assumes interrupts serviced within
-/// one DMA period; sampling rejects simultaneous HT/TC and TE as lost data.
+/// one DMA period; sampling rejects a missed half or transfer error.
 /// This is acquisition quarantine, separate from the AGC decision lockout.
 const TRANSITION_BLOCKS: u8 = 2;
 
@@ -114,6 +119,7 @@ pub struct Firmware {
     separate:          Readout,
     accum:             Accumulator,
     agc:               Agc,
+    dma_sequence:      u32,
     gains:             Option<(PgaGain, PgaGain)>,
     discard:           u8,
     evidence:          Option<DiagnosticEvidence>,
@@ -145,6 +151,7 @@ impl Firmware {
             mode: ReadoutMode::Separate,
             accum: Accumulator::new(),
             agc: Agc::new(),
+            dma_sequence: 0,
             gains: None,
             discard: TRANSITION_BLOCKS,
             evidence: None,
@@ -189,6 +196,33 @@ impl Firmware {
             mode: self.mode,
             window,
             reading,
+        }
+    }
+
+    /// Handle a checked DMA copy. A loss invalidates both the partial window
+    /// here and the caller's latest frame. Idle leaves the latest frame intact.
+    pub fn push_dma<G: GainControl>(
+        &mut self,
+        event: DmaEvent<&AdcSampleBuffer>,
+        pga: &mut G,
+        mode: ReadoutMode,
+        evidence: DiagnosticEvidence,
+    ) -> DmaEvent<ReadoutFrame> {
+        match event {
+            DmaEvent::Idle => DmaEvent::Idle,
+            DmaEvent::Lost(reason) => {
+                self.invalidate();
+                DmaEvent::Lost(reason)
+            }
+            DmaEvent::Ready(block) => {
+                self.dma_sequence = self.dma_sequence.wrapping_add(1);
+                let sample = demodulate_block(block, self.dma_sequence);
+                self.select_mode(mode);
+                match self.push(sample, pga, evidence) {
+                    Some(frame) => DmaEvent::Ready(frame),
+                    None => DmaEvent::Idle,
+                }
+            }
         }
     }
 

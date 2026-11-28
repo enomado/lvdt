@@ -2,13 +2,34 @@ use crate::lut::LUT_LEN;
 
 pub type AdcSampleBuffer = [u32; LUT_LEN];
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmaEvent<T> {
+    Idle,
+    Ready(T),
+    Lost(DmaLoss),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DmaLoss {
+    Overrun,
+    TransferError,
+}
+
+#[cfg(any(target_arch = "arm", test))]
+mod dma;
+
+#[cfg(any(target_arch = "arm", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadyBlock {
+    First,
+    Second,
+}
+
 #[cfg(target_arch = "arm")]
 pub use arm::{
-    ADC_BUFFER,
-    ReadyBlock,
     Sampling,
-    ack_dma,
     configure,
+    receive_dma,
     snapshot,
 };
 
@@ -26,27 +47,20 @@ mod arm {
     };
     use stm32g4xx_hal::rcc::Rcc;
 
-    use crate::lut::LUT_LEN;
-
-    const DMA_BUFFER_LEN: usize = LUT_LEN * 2;
-
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum ReadyBlock {
-        First,
-        Second,
-    }
-
-    impl ReadyBlock {
-        fn offset(self) -> usize {
-            match self {
-                ReadyBlock::First => 0,
-                ReadyBlock::Second => LUT_LEN,
-            }
-        }
-    }
+    use super::dma::{
+        self,
+        DMA_BUFFER_LEN,
+        DmaIo,
+    };
+    use super::{
+        AdcSampleBuffer,
+        DmaEvent,
+        LUT_LEN,
+        ReadyBlock,
+    };
 
     #[repr(C, align(4))]
-    pub struct AdcBuffer(UnsafeCell<[u32; DMA_BUFFER_LEN]>);
+    struct AdcBuffer(UnsafeCell<[u32; DMA_BUFFER_LEN]>);
     unsafe impl Sync for AdcBuffer {
     }
     impl AdcBuffer {
@@ -58,7 +72,7 @@ mod arm {
         }
     }
 
-    pub static ADC_BUFFER: AdcBuffer = AdcBuffer::new();
+    static ADC_BUFFER: AdcBuffer = AdcBuffer::new();
 
     pub struct Sampling {
         _adc1: ADC1,
@@ -181,8 +195,7 @@ mod arm {
 
     fn configure_adc_dma_from_common_cdr() {
         // DMA1 channel 2 (index 1): ADC12_COMMON.CDR (32-bit) → ADC_BUFFER,
-        // circular, word. Buffer is two coherent LUT_LEN blocks: HT means first
-        // half is stable, TC means second half is stable.
+        // circular, word. HT completes the first LUT_LEN block, TC the second.
         // CDR layout in 12/10-bit dual mode: master in [11:0], slave in [27:16].
         let common = unsafe { &*ADC12_COMMON::ptr() };
         let dma = unsafe { &*DMA1::ptr() };
@@ -227,37 +240,56 @@ mod arm {
         adc1.cr().modify(|_, w| w.adstart().set_bit());
     }
 
-    pub fn snapshot(block: ReadyBlock) -> [u32; LUT_LEN] {
-        let p = ADC_BUFFER.ptr();
-        let mut out = [0u32; LUT_LEN];
-        let offset = block.offset();
-        for i in 0..LUT_LEN {
-            out[i] = unsafe { core::ptr::read_volatile(p.add(offset + i)) };
+    fn copy_block(block: ReadyBlock, out: &mut AdcSampleBuffer) {
+        let offset = match block {
+            ReadyBlock::First => 0,
+            ReadyBlock::Second => LUT_LEN,
+        };
+        let mut p = unsafe { ADC_BUFFER.ptr().add(offset) };
+        // DMA writes aligned words to coherent SRAM. Keep the CPU's SRAM
+        // reads between the MMIO checks and use no references into the ring.
+        cortex_m::asm::dmb();
+        for word in out {
+            // Exactly LUT_LEN words, with the final increment at most one
+            // past the allocation.
+            unsafe {
+                *word = p.read_volatile();
+                p = p.add(1);
+            }
         }
+        cortex_m::asm::dmb();
+    }
+
+    /// Unchecked copy for the instruction-cost bench, with DMA inactive.
+    pub fn snapshot(block: ReadyBlock) -> AdcSampleBuffer {
+        let mut out = [0; LUT_LEN];
+        copy_block(block, &mut out);
         out
     }
 
-    /// Returns (ready_block, discontinuity). Simultaneous HT/TC means a lost
-    /// deadline: neither half is guaranteed stable. Do not demodulate it or
-    /// append it to an older coherent window.
-    pub fn ack_dma() -> (Option<ReadyBlock>, bool) {
-        let dma = unsafe { &*DMA1::ptr() };
-        let isr = dma.isr().read();
-        let ht = isr.htif(1).bit_is_set();
-        let tc = isr.tcif(1).bit_is_set();
-        let te = isr.teif(1).bit_is_set();
-        dma.ifcr()
-            .write(|w| w.ctcif(1).set_bit().cteif(1).set_bit().chtif(1).set_bit());
-        if te || (ht && tc) {
-            return (None, true);
+    struct AdcDma<'a>(&'a pac::dma1::RegisterBlock);
+
+    impl DmaIo for AdcDma<'_> {
+        fn read_isr(&mut self) -> u32 {
+            self.0.isr().read().bits()
         }
-        let ready = if tc {
-            Some(ReadyBlock::Second)
-        } else if ht {
-            Some(ReadyBlock::First)
-        } else {
-            None
-        };
-        (ready, te)
+
+        fn acknowledge(&mut self, flags: u32) {
+            self.0.ifcr().write(|w| unsafe { w.bits(flags) });
+        }
+
+        fn remaining(&mut self) -> usize {
+            usize::from(self.0.ch(1).ndtr().read().ndt().bits())
+        }
+
+        fn copy(&mut self, block: ReadyBlock, out: &mut AdcSampleBuffer) {
+            copy_block(block, out);
+        }
+    }
+
+    /// Called by DMA1_CH2, the sole consumer of this channel's flags and ring.
+    pub fn receive_dma(out: &mut AdcSampleBuffer) -> DmaEvent<&AdcSampleBuffer> {
+        let mut dma = AdcDma(unsafe { &*DMA1::ptr() });
+        dma::receive(&mut dma, out)
     }
 }

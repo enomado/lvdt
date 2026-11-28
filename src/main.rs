@@ -47,11 +47,13 @@ mod app {
     };
     use lvdt::sampling::{
         self,
+        AdcSampleBuffer,
+        DmaEvent,
+        DmaLoss,
         Sampling,
     };
     use lvdt::{
         clocks,
-        iq,
         readout_config,
     };
     use rtic_monotonics::systick::prelude::*;
@@ -114,15 +116,14 @@ mod app {
 
     #[local]
     struct Local {
-        _excitation:  Excitation,
-        _sampling:    Sampling,
-        _dma1:        DMA1,
-        adc_tc_count: u32,
-        display:      MyDisplay,
-        firmware:     Firmware,
-        pga:          Pga,
-        button_pin:   ButtonPin,
-        button_fsm:   ButtonFsm,
+        _excitation: Excitation,
+        _sampling:   Sampling,
+        _dma1:       DMA1,
+        display:     MyDisplay,
+        firmware:    Firmware,
+        pga:         Pga,
+        button_pin:  ButtonPin,
+        button_fsm:  ButtonFsm,
     }
 
     #[init]
@@ -168,15 +169,14 @@ mod app {
                 screen_mode:  ScreenMode::default(),
             },
             Local {
-                _excitation:  signal.excitation,
-                _sampling:    signal.sampling,
-                _dma1:        signal.dma1,
-                adc_tc_count: 0,
-                display:      ui.display,
-                firmware:     Firmware::new(SMOOTHING_BLOCKS, readout_config::midpoint_profile()),
-                pga:          signal.pga,
-                button_pin:   ui.button_pin,
-                button_fsm:   ButtonFsm::new(),
+                _excitation: signal.excitation,
+                _sampling:   signal.sampling,
+                _dma1:       signal.dma1,
+                display:     ui.display,
+                firmware:    Firmware::new(SMOOTHING_BLOCKS, readout_config::midpoint_profile()),
+                pga:         signal.pga,
+                button_pin:  ui.button_pin,
+                button_fsm:  ButtonFsm::new(),
             },
         )
     }
@@ -230,23 +230,12 @@ mod app {
         }
     }
 
-    #[task(binds = DMA1_CH2, priority = 5, local = [adc_tc_count, firmware, pga], shared = [latest, readout_mode])]
+    #[task(binds = DMA1_CH2, priority = 5,
+           local = [firmware, pga, adc_block: AdcSampleBuffer = [0; lvdt::lut::LUT_LEN]],
+           shared = [latest, readout_mode])]
     fn adc_dma(mut cx: adc_dma::Context) {
-        let (ready, discontinuity) = sampling::ack_dma();
-        if discontinuity {
-            cx.local.firmware.invalidate();
-            cx.shared.latest.lock(|l| *l = None);
-            defmt::error!("ADC DMA lost block or transfer error; window discarded");
-            return;
-        }
-        let Some(block) = ready else {
-            return;
-        };
-        *cx.local.adc_tc_count = cx.local.adc_tc_count.wrapping_add(1);
-        let buf = sampling::snapshot(block);
-        let demod = iq::demodulate_block(&buf, *cx.local.adc_tc_count);
+        let event = sampling::receive_dma(cx.local.adc_block);
         let selected = cx.shared.readout_mode.lock(|m| *m);
-        cx.local.firmware.select_mode(selected);
         // No independent continuity/excitation source is implemented here.
         // A configured midpoint readout may verify its measured monitor;
         // sensor continuity remains explicitly Unverified.
@@ -254,20 +243,40 @@ mod app {
             excitation: ExcitationEvidence::Unverified,
             sensor:     SensorIntegrity::Unverified,
         };
-        if let Some(frame) = cx.local.firmware.push(demod, cx.local.pga, evidence) {
-            cx.shared.latest.lock(|l| *l = Some(frame));
-            if *cx.local.adc_tc_count & 0x3ff < SMOOTHING_BLOCKS {
-                defmt::info!(
-                    "window={=u32} midpoint={=bool} acquired gain A=x{=u8} B=x{=u8}, next A=x{=u8} B=x{=u8}, readout_ok={=bool} verified={=bool}",
-                    frame.window.sample.sequence,
-                    selected == ReadoutMode::Midpoint,
-                    frame.window.gain_a.as_num(),
-                    frame.window.gain_b.as_num(),
-                    cx.local.pga.gain_a().as_num(),
-                    cx.local.pga.gain_b().as_num(),
-                    frame.reading.is_ok(),
-                    frame.reading.is_ok_and(|r| r.is_verified()),
-                );
+        match cx
+            .local
+            .firmware
+            .push_dma(event, cx.local.pga, selected, evidence)
+        {
+            DmaEvent::Idle => {}
+            DmaEvent::Lost(reason) => {
+                cx.shared.latest.lock(|l| *l = None);
+                match reason {
+                    DmaLoss::Overrun => defmt::error!("ADC DMA lost a block; window discarded"),
+                    // RM0440 §12.4.7: TE clears EN in hardware. Restarting
+                    // requires stopping DMA requests at the source and
+                    // reconfiguring the ADC/DMA pair. Report a stopped
+                    // acquisition and leave recovery to a device reset.
+                    DmaLoss::TransferError => {
+                        defmt::error!("ADC DMA transfer error; acquisition stopped, reset required")
+                    }
+                }
+            }
+            DmaEvent::Ready(frame) => {
+                cx.shared.latest.lock(|l| *l = Some(frame));
+                if frame.window.sample.sequence & 0x3ff < SMOOTHING_BLOCKS {
+                    defmt::info!(
+                        "window={=u32} midpoint={=bool} acquired gain A=x{=u8} B=x{=u8}, next A=x{=u8} B=x{=u8}, readout_ok={=bool} verified={=bool}",
+                        frame.window.sample.sequence,
+                        selected == ReadoutMode::Midpoint,
+                        frame.window.gain_a.as_num(),
+                        frame.window.gain_b.as_num(),
+                        cx.local.pga.gain_a().as_num(),
+                        cx.local.pga.gain_b().as_num(),
+                        frame.reading.is_ok(),
+                        frame.reading.is_ok_and(|r| r.is_verified()),
+                    );
+                }
             }
         }
     }
