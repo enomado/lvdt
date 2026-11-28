@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Проверяет штатный ARM ELF в Renode при запуске, потере DMA, TE и смене PGA."""
+"""Проверяет DMA и PGA штатного ARM ELF в Renode и сверяет захват с adc-replay."""
+import argparse
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 
 
@@ -46,7 +48,7 @@ def payload(value, variant):
         raise gdb.GdbError(f"Ожидался {variant}, получено {value}")
     return value[variant]["__0"]
 
-for sequence, a, b, expected_ratio, dump in frames:
+for block, sequence, a, b, expected_ratio, dump in frames:
     data = bytes.fromhex(dump)
     if not fields_end <= len(data) <= ty.sizeof:
         raise gdb.GdbError(f"Кадр {sequence}: неожиданный размер снимка {len(data)}")
@@ -62,7 +64,8 @@ for sequence, a, b, expected_ratio, dump in frames:
     ratio = float(payload(measurement["electrical"], "Separate")["difference_over_sum"]["__0"])
     if not abs(ratio - expected_ratio) < 0.001:
         raise gdb.GdbError(f"Кадр {sequence}: отношение {ratio}, ожидалось {expected_ratio}")
-    print(f"#{sequence} x{a}/x{b} {ratio:.6f}")
+    print(f"frame block={block} sequence={actual_sequence} mode=Separate"
+          f" gain_a={gains[0]} gain_b={gains[1]} ratio={ratio:+.6f}")
 """
 
 
@@ -93,12 +96,7 @@ def rtt_stop_frame(elf):
     return symbols["_SEGGER_RTT"], frame.hex()
 
 
-def main():
-    here = Path(__file__).resolve().parent
-    root = here.parents[1]
-    renode = os.environ.get("RENODE", str(Path.home() / "opt/renode_1.17.0-portable/renode"))
-    gdb = os.environ.get("GDB", "gdb")
-    target = "thumbv7em-none-eabihf"
+def build_lvdt(root, target):
     build = subprocess.check_output([
         "cargo", "build", "--bin", "lvdt", "--locked", "--target", target,
         "--message-format=json-render-diagnostics",
@@ -106,10 +104,57 @@ def main():
     for artifact in map(json.loads, build.splitlines()):
         if (artifact["reason"] == "compiler-artifact"
                 and artifact["target"]["kind"] == ["bin"] and artifact.get("executable")):
-            elf = artifact["executable"]
-            break
-    else:
-        raise SystemExit("Cargo не вернул путь к ELF lvdt")
+            return artifact["executable"]
+    raise SystemExit(f"Cargo не вернул путь к lvdt для {target}")
+
+
+def decode_frame_dumps(dumps):
+    frames = []
+    for dump in dumps:
+        block, sequence, a, b, ratio, data = dump.split()
+        frames.append((int(block), int(sequence), int(a), int(b), float(ratio), data))
+    return frames
+
+
+def capture_adc(blocks, first_missing, last_block):
+    capture = bytearray()
+    numbers = []
+    for record in blocks:
+        block, a, b, data = record.split()
+        number = int(block)
+        words = bytes.fromhex(data)
+        if len(words) != 128 * 4:
+            raise SystemExit(f"Блок {number}: ожидалось 128 слов ADC")
+        numbers.append(number)
+        capture.extend(struct.pack("<IBB", number, int(a), int(b)) + words)
+    expected = [number for number in range(1, last_block + 1) if number != first_missing]
+    if numbers != expected:
+        raise SystemExit(f"Ожидались блоки 1–{last_block} с пропуском {first_missing}, получены {numbers}")
+    return bytes(capture)
+
+
+def check_replay(host, capture, first_missing, frames):
+    output = subprocess.check_output(
+        [host, "adc-replay", "separate", "--block-gains", "-"], input=capture, timeout=30,
+    ).decode()
+    lines = [line.partition(" excitation=")[0] for line in output.splitlines()]
+    gap = f"unavailable reason=Gap first_missing={first_missing} missing=1"
+    expected = [frames[0], gap, frames[1]]
+    if lines != expected:
+        raise SystemExit("adc-replay разошёлся с latest штатного ELF\n"
+                         + "\n".join(expected) + "\nФактический вывод\n" + output)
+    return gap
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture", type=Path, help="сохранить проверенный захват в формате --block-gains")
+    args = parser.parse_args()
+    here = Path(__file__).resolve().parent
+    root = here.parents[1]
+    renode = os.environ.get("RENODE", str(Path.home() / "opt/renode_1.17.0-portable/renode"))
+    gdb = os.environ.get("GDB", "gdb")
+    elf = build_lvdt(root, "thumbv7em-none-eabihf")
     debugger = [gdb, "-nx", "-batch", "-iex", "set auto-load off", elf]
     layout = subprocess.check_output([
         *debugger,
@@ -134,23 +179,36 @@ def main():
         print((error.stdout or b"").decode(errors="replace"))
         raise SystemExit("Сценарий Renode не завершился за 60 с") from None
     lines = [line.strip() for line in result.stdout.splitlines()]
-    passed = [line for line in lines if line.startswith("LVDT DMA LOSS PASS")]
-    dumps = [line.removeprefix("LVDT PGA FRAME ") for line in lines if line.startswith("LVDT PGA FRAME ")]
-    if (result.returncode or len(passed) != 1 or len(dumps) != 2
+
+    def records(prefix):
+        return [line.removeprefix(prefix) for line in lines if line.startswith(prefix)]
+
+    dma_pass = "LVDT DMA LOSS PASS"
+    passed = records(dma_pass)
+    dumps = records("LVDT PGA FRAME ")
+    replay_dumps = records("LVDT PGA REPLAY FRAME ")
+    adc_prefix = "LVDT ADC BLOCK "
+    if (result.returncode or len(passed) != 1 or len(dumps) != 2 or len(replay_dumps) != 2
             or any("LVDT DMA LOSS FAIL" in line for line in lines)):
-        print(result.stdout)
+        print("\n".join(line for line in lines if not line.startswith(adc_prefix)))
         raise SystemExit("Сценарий ADC/DMA в Renode не прошёл")
-    frames = []
-    for dump in dumps:
-        sequence, a, b, ratio, data = dump.split()
-        frames.append((int(sequence), int(a), int(b), float(ratio), data))
+    replay_frames = decode_frame_dumps(replay_dumps)
+    frames = decode_frame_dumps(dumps) + replay_frames
     check_frames = f"frames = {frames!r}\n" + GDB_PGA_FRAMES
     checked = subprocess.check_output([
         *debugger, "-ex", "set language rust",
         "-ex", f"python exec({check_frames!r})",
     ], cwd=root, text=True, timeout=30).splitlines()
-    print(passed[0])
-    print(f"LVDT PGA PASS ({checked[0]} -> both CSRs x4; 2 + 64 blocks -> {checked[1]})")
+    print(dma_pass + passed[0])
+    print(f"LVDT PGA PASS ({checked[0]} -> {checked[1]})")
+
+    first_missing = replay_frames[0][0] + 1
+    capture = capture_adc(records(adc_prefix), first_missing, replay_frames[-1][0])
+    host = build_lvdt(root, "host-tuple")
+    gap = check_replay(host, capture, first_missing, checked[2:])
+    if args.capture is not None:
+        args.capture.write_bytes(capture)
+    print(f"LVDT PGA REPLAY PASS ({gap}; {checked[3]})")
 
 
 if __name__ == "__main__":

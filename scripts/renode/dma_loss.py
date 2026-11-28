@@ -220,63 +220,92 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
         # Каждая форма масштабируется по только что прочитанной паре CSR.
         return stage_period(tuple(peak * gain for peak, gain in zip(input_peaks, pga_gains(read_csrs()))))
 
-    def record_pga_frame(sequence, expected_i, acquired_gains):
+    def read_hex(address, size):
+        return BitConverter.ToString(bus.ReadBytes(address, size)).replace("-", "")
+
+    def record_pga_frame(prefix, block, sequence, expected_i, acquired_gains, expected_ratio):
         frame(sequence, expected_i[0])
         i_b = BitConverter.ToInt32(bus.ReadBytes(i_b_addr, 4), 0)
         require(i_b == expected_i[1], "кадр #{}: I канала B {}, ожидалось {}".format(
             sequence, i_b, expected_i[1]))
-        data = "".join("{:02x}".format(int(byte)) for byte in bus.ReadBytes(frame_addr, frame_size))
         # Хостовый GDB декодирует Rust-варианты и поля из этого снимка SRAM.
-        print("LVDT PGA FRAME {} {} {} {:.9f} {}".format(
-            sequence, acquired_gains[0], acquired_gains[1], expected_ratio, data))
+        print("{} {} {} {} {} {:.9f} {}".format(
+            prefix, block, sequence, acquired_gains[0], acquired_gains[1],
+            expected_ratio, read_hex(frame_addr, frame_size)))
 
-    monitor.Parse("machine Reset")
-    boot()
-    no_frame("перед сценарием PGA")
-    initial_csrs = read_csrs()
-    initial_gains = pga_gains(initial_csrs)
-    require(initial_gains == (2, 2) and csr_writes() == (1, 1)
-            and all(csr & OPAMP_ROUTE_MASK == OPAMP_ADC_PGA for csr in initial_csrs),
-            "неверная начальная настройка OPAMP1/2 CSR: {}".format(initial_csrs))
+    def run_pga_scenario(lose_transition):
+        monitor.Parse("machine Reset")
+        pga_ring = boot()
+        no_frame("перед сценарием PGA")
+        initial_csrs = read_csrs()
+        initial_gains = pga_gains(initial_csrs)
+        require(initial_gains == (2, 2) and csr_writes() == (1, 1)
+                and all(csr & OPAMP_ROUTE_MASK == OPAMP_ADC_PGA for csr in initial_csrs),
+                "неверная начальная настройка OPAMP1/2 CSR: {}".format(initial_csrs))
 
-    steady_peaks = (180, 100)
-    expected_ratio = float(steady_peaks[1] - steady_peaks[0]) / sum(steady_peaks)
-    weak_i = stage_inputs(steady_peaks)
-    for sequence in range(1, first + 1):
-        complete_half(HT if sequence % 2 else TC)
-        if sequence < first:
-            no_frame("слабый сигнал, блок {}".format(sequence))
-            require(read_csrs() == initial_csrs and csr_writes() == (1, 1),
-                    "CSR изменились до первого кадра, блок {}".format(sequence))
+        def accept_block(block, pending_tc=False):
+            flag = HT if block % 2 else TC
+            if not pending_tc:
+                bus.WriteDoubleWord(DMA_INJECT, flag)
+            else:
+                require(bus.ReadDoubleWord(DMA1_ISR) == TC and flag == TC,
+                        "ожидалась сохранённая вторая половина")
+            if lose_transition:
+                # Снимок кольца и CSR сделан до IRQ, который может изменить PGA.
+                a, b = pga_gains(read_csrs())
+                address = pga_ring + (4 * BLOCK_LEN if flag == TC else 0)
+                data = read_hex(address, 4 * BLOCK_LEN)
+            irq(flag)
+            if lose_transition:
+                print("LVDT ADC BLOCK {} {} {} {}".format(block, a, b, data))
 
-    raised_csrs = read_csrs()
-    raised_gains = pga_gains(raised_csrs)
-    require(csr_writes() == (2, 2) and raised_gains == (4, 4)
-            and tuple(csr & ~PGA_MASK for csr in raised_csrs) ==
-            tuple(csr & ~PGA_MASK for csr in initial_csrs),
-            "в IRQ кадра #{} ожидалась одна запись новой ступени в каждый CSR".format(first))
-    record_pga_frame(first, weak_i, initial_gains)
+        steady_peaks = (180, 100)
+        expected_ratio = float(steady_peaks[1] - steady_peaks[0]) / sum(steady_peaks)
+        weak_i = stage_inputs(steady_peaks)
+        for block in range(1, first + 1):
+            accept_block(block)
+            if block < first:
+                no_frame("слабый сигнал, блок {}".format(block))
+                require(read_csrs() == initial_csrs and csr_writes() == (1, 1),
+                        "CSR изменились до первого кадра, блок {}".format(block))
 
-    def complete_at_raised_gain(sequence):
-        complete_half(HT if sequence % 2 else TC)
-        require(read_csrs() == raised_csrs and csr_writes() == (2, 2),
-                "лишняя запись OPAMP CSR, блок {}".format(sequence))
+        raised_csrs = read_csrs()
+        raised_gains = pga_gains(raised_csrs)
+        require(csr_writes() == (2, 2) and raised_gains == (4, 4)
+                and tuple(csr & ~PGA_MASK for csr in raised_csrs) ==
+                tuple(csr & ~PGA_MASK for csr in initial_csrs),
+                "в IRQ кадра #{} ожидалась одна запись новой ступени в каждый CSR".format(first))
+        prefix = "LVDT PGA REPLAY FRAME" if lose_transition else "LVDT PGA FRAME"
+        record_pga_frame(prefix, first, first, weak_i, initial_gains, expected_ratio)
 
-    # У обоих переходных блоков обратный знак (B > A) и отличающиеся I
-    # обоих каналов. Попадание любого из них в окно меняет точную проекцию.
-    stage_inputs((60, 400))
-    transition_end = first + QUARANTINE
-    for sequence in range(first + 1, transition_end + 1):
-        complete_at_raised_gain(sequence)
-        frame(first, weak_i[0])
+        # У переходных и карантинных блоков I обоих каналов отличаются от
+        # свежего сигнала. Их попадание в окно изменит точную проекцию.
+        stage_inputs((60, 400))
+        lost = int(lose_transition)
+        if lose_transition:
+            # HT блока first + 1 устаревает при завершении следующего TC.
+            # Сам TC уже перенёс вторую половину и остаётся для нового IRQ.
+            bus.WriteDoubleWord(DMA_INJECT, HT | LATE_TC)
+            irq(HT, pending=TC)
+            no_frame("потеря первого переходного блока")
 
-    fresh_i = stage_inputs(steady_peaks)
-    next_frame = transition_end + WINDOW
-    for sequence in range(transition_end + 1, next_frame + 1):
-        complete_at_raised_gain(sequence)
-        if sequence < next_frame:
-            frame(first, weak_i[0])
-    record_pga_frame(next_frame, fresh_i, raised_gains)
+        transition_end = first + lost + QUARANTINE
+        next_frame = transition_end + WINDOW
+        for block in range(first + lost + 1, next_frame + 1):
+            if block == transition_end + 1:
+                fresh_i = stage_inputs(steady_peaks)
+            accept_block(block, pending_tc=lose_transition and block == first + 2)
+            require(read_csrs() == raised_csrs and csr_writes() == (2, 2),
+                    "лишняя запись OPAMP CSR, блок {}".format(block))
+            if block < next_frame:
+                if lose_transition:
+                    no_frame("восстановление после потери, блок {}".format(block))
+                else:
+                    frame(first, weak_i[0])
+        record_pga_frame(prefix, next_frame, next_frame - lost, fresh_i, raised_gains, expected_ratio)
+
+    run_pga_scenario(lose_transition=False)
+    run_pga_scenario(lose_transition=True)
 
 
 def mc_run_dma_loss(layout, rtt, stop_frame):
