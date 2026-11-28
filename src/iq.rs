@@ -146,6 +146,55 @@ impl Iq {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ChannelAccumulator {
+    i:         i64,
+    q:         i64,
+    abs_sum:   i64,
+    sq_sum:    i64,
+    sat_count: u16,
+    peak_abs:  u16,
+}
+
+impl ChannelAccumulator {
+    const fn new() -> Self {
+        Self {
+            i:         0,
+            q:         0,
+            abs_sum:   0,
+            sq_sum:    0,
+            sat_count: 0,
+            peak_abs:  0,
+        }
+    }
+
+    fn push(&mut self, iq: Iq, stats: ChannelStats) {
+        self.i += i64::from(iq.i);
+        self.q += i64::from(iq.q);
+        self.abs_sum += i64::from(stats.abs_sum);
+        self.sq_sum += i64::from(stats.sq_sum);
+        self.sat_count = self.sat_count.saturating_add(stats.sat_count);
+        self.peak_abs = self.peak_abs.max(stats.peak_abs);
+    }
+
+    fn drain_average(&mut self, count: i64) -> (Iq, ChannelStats) {
+        let average = (
+            Iq {
+                i: (self.i / count) as i32,
+                q: (self.q / count) as i32,
+            },
+            ChannelStats {
+                abs_sum:   (self.abs_sum / count) as i32,
+                sq_sum:    (self.sq_sum / count) as i32,
+                sat_count: self.sat_count,
+                peak_abs:  self.peak_abs,
+            },
+        );
+        *self = Self::new();
+        average
+    }
+}
+
 /// Когерентный накопитель I/Q по N подряд идущим блокам.
 ///
 /// `LUT_LEN` сэмплов в одном DMA‑блоке = ровно один период возбуждения, так
@@ -156,89 +205,54 @@ impl Iq {
 /// `DemodulatedSample` (в той же шкале, что и одиночный блок) и сбрасывается.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Accumulator {
-    a_i:    i64,
-    a_q:    i64,
-    b_i:    i64,
-    b_q:    i64,
-    a_abs:  i64,
-    a_sq:   i64,
-    b_abs:  i64,
-    b_sq:   i64,
-    a_sat:  u32,
-    b_sat:  u32,
-    a_peak: u16,
-    b_peak: u16,
-    count:  u32,
+    a:     ChannelAccumulator,
+    b:     ChannelAccumulator,
+    count: u32,
 }
 
 impl Accumulator {
     pub const fn new() -> Self {
         Self {
-            a_i:    0,
-            a_q:    0,
-            b_i:    0,
-            b_q:    0,
-            a_abs:  0,
-            a_sq:   0,
-            b_abs:  0,
-            b_sq:   0,
-            a_sat:  0,
-            b_sat:  0,
-            a_peak: 0,
-            b_peak: 0,
-            count:  0,
+            a:     ChannelAccumulator::new(),
+            b:     ChannelAccumulator::new(),
+            count: 0,
         }
     }
 
+    /// Добавляет блок. При попытке превысить `u32::MAX` блоков в окне паникует.
     pub fn push(&mut self, sample: &DemodulatedSample) {
-        self.a_i += sample.a.i as i64;
-        self.a_q += sample.a.q as i64;
-        self.b_i += sample.b.i as i64;
-        self.b_q += sample.b.q as i64;
-        self.a_abs += sample.stats_a.abs_sum as i64;
-        self.a_sq += sample.stats_a.sq_sum as i64;
-        self.b_abs += sample.stats_b.abs_sum as i64;
-        self.b_sq += sample.stats_b.sq_sum as i64;
-        // sat_count в окне — это total touch'ей по всем блокам, без деления
-        // на N. Любой одиночный block с клиппингом флагнет всё окно.
-        self.a_sat = self.a_sat.saturating_add(sample.stats_a.sat_count as u32);
-        self.b_sat = self.b_sat.saturating_add(sample.stats_b.sat_count as u32);
-        self.a_peak = self.a_peak.max(sample.stats_a.peak_abs);
-        self.b_peak = self.b_peak.max(sample.stats_b.peak_abs);
-        self.count = self.count.wrapping_add(1);
+        self.count = self
+            .count
+            .checked_add(1)
+            .expect("I/Q window exceeds u32::MAX blocks");
+        self.a.push(sample.a, sample.stats_a);
+        self.b.push(sample.b, sample.stats_b);
     }
 
     pub fn count(&self) -> u32 {
         self.count
     }
 
+    /// Возвращает результат окна с переданным `sequence` и очищает накопитель.
+    /// I/Q, сумму модулей и энергию усредняет с округлением к нулю. Касания
+    /// рельсов суммирует с насыщением до `u16::MAX`, пик берёт по всему окну.
+    ///
+    /// # Panics
+    ///
+    /// При вызове с пустым окном.
     pub fn drain_average(&mut self, sequence: u32) -> DemodulatedSample {
-        let n = self.count.max(1) as i64;
-        let out = DemodulatedSample {
-            a: Iq {
-                i: (self.a_i / n) as i32,
-                q: (self.a_q / n) as i32,
-            },
-            b: Iq {
-                i: (self.b_i / n) as i32,
-                q: (self.b_q / n) as i32,
-            },
-            stats_a: ChannelStats {
-                abs_sum:   (self.a_abs / n) as i32,
-                sq_sum:    (self.a_sq / n) as i32,
-                sat_count: self.a_sat.min(u16::MAX as u32) as u16,
-                peak_abs:  self.a_peak,
-            },
-            stats_b: ChannelStats {
-                abs_sum:   (self.b_abs / n) as i32,
-                sq_sum:    (self.b_sq / n) as i32,
-                sat_count: self.b_sat.min(u16::MAX as u32) as u16,
-                peak_abs:  self.b_peak,
-            },
+        let count = i64::from(self.count);
+        assert!(count != 0, "cannot average an empty I/Q window");
+        let (a, stats_a) = self.a.drain_average(count);
+        let (b, stats_b) = self.b.drain_average(count);
+        self.count = 0;
+        DemodulatedSample {
+            a,
+            b,
+            stats_a,
+            stats_b,
             sequence,
-        };
-        *self = Self::new();
-        out
+        }
     }
 }
 
@@ -400,6 +414,76 @@ mod tests {
         assert!((avg.b.q - single.b.q).abs() <= 1);
         let dev = avg.a.deviation();
         assert!((dev.mag_pct - 100.0).abs() < 0.05, "mag_pct={}", dev.mag_pct);
+    }
+
+    #[test]
+    fn accumulator_averages_asymmetric_blocks_and_clears_the_window() {
+        let silence = [pack_dual_adc(2048, 2048); LUT_LEN];
+        let mut first = silence;
+        let mut second = silence;
+        // At 0 and 1/4 period, each impulse contributes entirely to Q or I.
+        first[0] = pack_dual_adc(2045, 2057);
+        first[LUT_LEN / 4] = pack_dual_adc(0, 2026);
+        second[0] = pack_dual_adc(2056, 2032);
+        second[LUT_LEN / 4] = pack_dual_adc(2049, 2099);
+        let first = demodulate_block(&first, 41);
+        let second = demodulate_block(&second, 42);
+
+        let mut acc = Accumulator::new();
+        acc.push(&first);
+        acc.push(&second);
+        assert_eq!(acc.count(), 2);
+        assert_eq!(
+            acc.drain_average(7),
+            DemodulatedSample {
+                a:        Iq {
+                    i: (-2047 * 2047) / 2,
+                    q: (5 * 2047) / 2,
+                },
+                b:        Iq {
+                    i: (29 * 2047) / 2,
+                    q: (-7 * 2047) / 2,
+                },
+                stats_a:  ChannelStats {
+                    abs_sum:   1030,
+                    sq_sum:    2_097_189,
+                    sat_count: 1,
+                    peak_abs:  2048,
+                },
+                stats_b:  ChannelStats {
+                    abs_sum:   49,
+                    sq_sum:    1711,
+                    sat_count: 0,
+                    peak_abs:  51,
+                },
+                sequence: 7,
+            }
+        );
+        assert_eq!(acc.count(), 0);
+        acc.push(&second);
+        assert_eq!(acc.drain_average(second.sequence), second);
+    }
+
+    #[test]
+    fn accumulator_saturates_rail_touches_per_channel() {
+        let mut block = [pack_dual_adc(0, 2048); LUT_LEN];
+        block[0] = pack_dual_adc(0, 4095);
+        let sample = demodulate_block(&block, 0);
+        let mut acc = Accumulator::new();
+        // A accumulates exactly 65536 touches, B one per block.
+        let blocks = (u16::MAX as usize + 1) / LUT_LEN;
+        for _ in 0..blocks {
+            acc.push(&sample);
+        }
+        let avg = acc.drain_average(1);
+        assert_eq!(avg.stats_a.sat_count, u16::MAX);
+        assert_eq!(usize::from(avg.stats_b.sat_count), blocks);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot average an empty I/Q window")]
+    fn accumulator_rejects_empty_window() {
+        Accumulator::new().drain_average(0);
     }
 
     #[test]
