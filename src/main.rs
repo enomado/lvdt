@@ -188,7 +188,7 @@ mod app {
 
         let sda = gpiob.pb9.into_alternate_open_drain();
         let scl = gpioa.pa15.into_alternate_open_drain();
-        let display = oled::arm::configure(i2c1, sda, scl, rcc);
+        let display = oled::arm::configure(i2c1, sda, scl, rcc, Mono::now);
 
         // USER button K1 = PC13, active HIGH (см. WeAct G474 V1.0 schematic):
         // K1 замыкает PC13 через R4=330Ω на 3.3V, внешнего pull-down нет.
