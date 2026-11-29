@@ -165,7 +165,6 @@ if request.IsInit:
     registers = {}
     late_tc = False
     reload_count = {CNDTR1: 0, CNDTR2: 0}
-    irq_connected = True
     irq_level = globals().get("irq_level", False)
 
     def update_irq():
@@ -173,7 +172,7 @@ if request.IsInit:
         # Флаги HT/TC/TE в ISR сдвинуты на четыре бита относительно
         # соответствующих разрешений CCR2. TE сбрасывает EN, но оставляет TEIE.
         flags = registers.get(ISR, 0) & (HT | TC | TE)
-        level = irq_connected and bool(flags & (registers.get(CCR2, 0) << 4))
+        level = bool(flags & (registers.get(CCR2, 0) << 4))
         if level != irq_level:
             irq_level = level
             self.GetMachine()["sysbus.nvic"].OnGPIO(12, irq_level)
@@ -240,13 +239,14 @@ elif request.IsWrite:
             else:
                 late_tc = bool(value & LATE_TC)
                 complete_half(value & (HT | TC))
-    elif offset == IRQ_LINE:
-        # Сценарий с ручными паузами между IRQ может отсоединить линию.
-        irq_connected = bool(value)
-        update_irq()
-    else:
+    elif offset != IRQ_LINE:
         registers[offset] = value
         if offset == IFCR:
+            if late_tc:
+                # CPU уже прочитал HT и подготовил маску. Снимки ISR на
+                # входе IRQ не должны завершать перенос.
+                late_tc = False
+                complete_half(TC)
             # W1C для обоих каналов, включая групповой сброс при настройке.
             clear = value | (0x0f if value & 1 else 0) | (0xf0 if value & 0x10 else 0)
             registers[ISR] = registers.get(ISR, 0) & ~clear
@@ -258,10 +258,6 @@ elif request.IsWrite:
 elif request.IsRead:
     offset = request.Offset
     request.Value = int(irq_level) if offset == IRQ_LINE else registers.get(offset, 0)
-    if offset == ISR and late_tc:
-        # Возвращаем HT. К записи IFCR DMA уже завершил вторую половину.
-        late_tc = False
-        complete_half(TC)
 '''
 
 tim6: Python.PythonPeripheral @ sysbus 0x40001000

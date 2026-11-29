@@ -224,7 +224,7 @@ def main():
         "-ex", f"python exec({check_frames!r})",
     ], cwd=root, text=True, timeout=30).splitlines()
     print(dma_pass + passed[0])
-    print(f"LVDT DMA LAP PASS ({checked[0]})")
+    print(f"LVDT DMA LAP PASS (IRQ12 W1C HT -> HT|TC; {checked[0]})")
     print(f"LVDT PGA PASS ({checked[1]} -> {checked[2]})")
 
     host = build_lvdt(root, "host-tuple")
