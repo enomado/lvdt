@@ -11,7 +11,7 @@ import cmath
 from concurrent.futures import ProcessPoolExecutor
 import csv
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 import math
 import sys
 
@@ -292,40 +292,47 @@ def emit_travel(writer):
             writer.writerows(("sample", a, b) for a, b in values)
 
 
-def travel_passes(topology):
-    """One continuous history: settle at -70 um from the demagnetized state,
-    step up through every travel coordinate to +70 um, then back down.
+def travel_passes(topology, backlash_um=0, xs=None):
+    """One continuous history: settle at the first plateau from the
+    demagnetized state, step up through every travel coordinate `xs` (by
+    default the whole travel, -70 to +70 um), then back down.
 
     Each position starts from the last state of the previous one, so currents,
     flux, pinned polarization and viscosity carry over; the core is moved
-    between two samples. Returns (direction, case, ADC period, saturation),
-    with the turning point +70 um closing the up pass and opening the down pass.
+    between two samples. On the way down the core stands `backlash_um` above
+    the plateau coordinate, as a lead screw with backlash would leave it.
+    Returns (direction, plateau coordinate, case, ADC period, saturation);
+    `case.x_um` is where the core actually stands. The last plateau closes
+    the up pass and opens the down pass.
     """
-    xs = sorted((*TRAVEL_FIT_UM, *TRAVEL_CHECK_UM))
+    xs = sorted(xs or (*TRAVEL_FIT_UM, *TRAVEL_CHECK_UM))
     state, result = None, []
-    for direction, order in (("up", xs), ("down", xs[::-1])):
+    for direction, order, offset in (("up", xs, 0), ("down", xs[::-1], backlash_um)):
         for x in order:
-            case = travel_case(topology, x, memory=True)
+            case = travel_case(topology, x + offset, memory=True)
             model = build_model(case)
             period = periodic_response(model, topology, FREQUENCY_HZ, case.drive_rms, case.steps,
                                        max_cycles=300, initial_state=state)
             state = period.samples[-1].state
-            result.append((direction, case, sampled_period(case, period),
+            result.append((direction, x, case, sampled_period(case, period),
                            peak_saturation(model, period)))
     return result
 
 
-def emit_travel_passes(writer):
+def emit_travel_passes(writer, backlash_um=0):
+    """`pass` records: the core position, then as the last field the plateau
+    coordinate the down pass was meant to reach; both agree on the way up."""
     topologies = ("separate", "midpoint")
     # Each history is sequential; the two topologies run side by side.
     with ProcessPoolExecutor(max_workers=2) as pool:
-        histories = list(pool.map(travel_passes, topologies))
+        histories = list(pool.map(partial(travel_passes, backlash_um=backlash_um), topologies))
     for topology, history in zip(topologies, histories):
         phase = off_null_phase(topology, memory=True)
-        for direction, case, values, saturation in history:
+        for direction, plateau, case, values, saturation in history:
             expected, _, _ = oracle(case, values, phase)
-            writer.writerow(("pass", topology, direction, case.x_um, int(case.x_um in TRAVEL_FIT_UM),
-                             phase, *case.fixed_gains, expected.real, expected.imag, saturation))
+            writer.writerow(("pass", topology, direction, case.x_um, int(plateau in TRAVEL_FIT_UM),
+                             phase, *case.fixed_gains, expected.real, expected.imag, saturation,
+                             plateau))
             writer.writerows(("sample", a, b) for a, b in values)
 
 
@@ -333,11 +340,18 @@ def main():
     if sys.argv[1:] == ["travel"]:
         emit_travel(csv.writer(sys.stdout))
         return
-    if sys.argv[1:] == ["travel-passes"]:
-        emit_travel_passes(csv.writer(sys.stdout))
+    if sys.argv[1:2] == ["travel-passes"]:
+        match sys.argv[2:]:
+            case []:
+                backlash_um = 0
+            case ["--backlash-um", value]:
+                backlash_um = float(value)
+            case _:
+                sys.exit("usage: physical_firmware_study.py travel-passes [--backlash-um B]")
+        emit_travel_passes(csv.writer(sys.stdout), backlash_um)
         return
     if sys.argv[1:]:
-        sys.exit("usage: physical_firmware_study.py [travel|travel-passes]")
+        sys.exit("usage: physical_firmware_study.py [travel|travel-passes [--backlash-um B]]")
     emit(csv.writer(sys.stdout))
 
 

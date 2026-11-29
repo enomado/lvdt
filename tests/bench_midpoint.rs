@@ -428,7 +428,7 @@ fn ratios(frame: &ReadoutFrame) -> [f64; 2] {
 
 #[test]
 fn bench_profile_from_coupled_model_runs_board_and_capture() {
-    let mut travel: Vec<_> = travel_points("travel")
+    let mut travel: Vec<_> = travel_points(&["travel"])
         .into_iter()
         .filter(|p| p.setup.mode == ReadoutMode::Midpoint)
         .collect();

@@ -71,6 +71,7 @@ use coupled::{
     TravelPoint,
     model_fixture,
     travel_points,
+    travel_records,
 };
 
 const UNKNOWN: DiagnosticEvidence = DiagnosticEvidence {
@@ -792,7 +793,7 @@ fn nominal_midpoint_profile(setup: &ReadoutSetup, signal_residual_rms_v: f64) ->
 
 fn travel() -> &'static [TravelPoint] {
     static TRAVEL: OnceLock<Vec<TravelPoint>> = OnceLock::new();
-    TRAVEL.get_or_init(|| travel_points("travel"))
+    TRAVEL.get_or_init(|| travel_points(&["travel"]))
 }
 
 /// `adc-replay` for a travel setup. Midpoint judges harmonics by the
@@ -944,6 +945,28 @@ fn polynomial_mechanical_calibration_removes_saturated_travel_nonlinearity() {
     }
 }
 
+/// A `pass` record names the core position after the direction and the
+/// plateau coordinate last; a `travel` record has only the position.
+#[test]
+fn travel_records_carry_the_core_and_the_plateau() {
+    let records = "travel,midpoint,-8,0,-0.03,0.5,0.125,0.1,0.01,0.9\n\
+                   pass,midpoint,down,23.5,1,-0.002,0.5,0.125,0.2,0.02,0.95,20\n";
+    let points = travel_records(records);
+    let read: Vec<_> = points
+        .iter()
+        .map(|p| (p.pass, p.position_um, p.plateau_um, p.fit, p.saturation))
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (TravelPass::Independent, -8., -8., false, 0.9),
+            (TravelPass::Down, 23.5, 20., true, 0.95),
+        ]
+    );
+    assert_eq!(points[1].setup.fixed, [0.5, 0.125]);
+    assert_eq!([points[1].expected, points[1].quadrature], [0.2, 0.02]);
+}
+
 #[test]
 fn one_calibration_reads_both_travel_directions_of_pinned_core_alike() {
     let path = MeasurementFile(std::env::temp_dir().join(format!("lvdt-passes-{}.txt", std::process::id())));
@@ -952,7 +975,7 @@ fn one_calibration_reads_both_travel_directions_of_pinned_core_alike() {
     let [plan_path, table_path] = ["plateaus", "table"].map(|name| {
         MeasurementFile(std::env::temp_dir().join(format!("lvdt-passes-{name}-{}.txt", std::process::id())))
     });
-    let history = travel_points("travel-passes");
+    let history = travel_points(&["travel-passes"]);
     for mode in [ReadoutMode::Separate, ReadoutMode::Midpoint] {
         let name = if mode == ReadoutMode::Separate {
             "separate"
@@ -970,6 +993,8 @@ fn one_calibration_reads_both_travel_directions_of_pinned_core_alike() {
         assert_eq!((up.len(), down.len()), (14, 14));
         assert!(up.windows(2).all(|w| w[0].position_um < w[1].position_um));
         assert!(down.windows(2).all(|w| w[0].position_um > w[1].position_um));
+        // Without backlash the core stands on the plateau both ways.
+        assert!(points.iter().all(|p| p.position_um == p.plateau_um));
         // Pinning and viscosity are active: at the same coordinates and drive
         // the characteristic differs from the memoryless sweep.
         let stationary = |x: f64| {

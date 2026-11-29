@@ -53,7 +53,11 @@ pub enum TravelPass {
 /// One stationary position of a saturated travel sweep.
 pub struct TravelPoint {
     pub pass:        TravelPass,
+    /// Where the core stands.
     pub position_um: f64,
+    /// The plateau the travel meant to reach. It differs from `position_um`
+    /// only on the down pass of `travel-passes --backlash-um B`, by B.
+    pub plateau_um:  f64,
     /// Part of the calibration table; the other positions only check it.
     pub fit:         bool,
     pub setup:       ReadoutSetup,
@@ -68,11 +72,21 @@ pub struct TravelPoint {
     pub samples:     Vec<[f64; 2]>,
 }
 
+/// Travel points of the model run with `args`: `["travel"]`,
+/// `["travel-passes"]` or `["travel-passes", "--backlash-um", B]`.
+pub fn travel_points(args: &[&str]) -> Vec<TravelPoint> {
+    let points = travel_records(&model_fixture(args));
+    assert_eq!(points.len(), if args == ["travel"] { 28 } else { 56 });
+    assert!(points.iter().all(|p| p.samples.len() == LUT_LEN));
+    points
+}
+
 /// Parses `travel` or `travel-passes` records. A `pass` record carries the
-/// direction as an extra third field; the remaining fields match `travel`.
-pub fn travel_points(argument: &str) -> Vec<TravelPoint> {
+/// direction as an extra third field and the plateau coordinate as the last
+/// one; the fields between match `travel`.
+pub fn travel_records(text: &str) -> Vec<TravelPoint> {
     let mut points = Vec::<TravelPoint>::new();
-    for line in model_fixture(&[argument]).lines() {
+    for line in text.lines() {
         let f: Vec<_> = line.split(',').collect();
         let number = |k: usize| f[k].parse::<f64>().unwrap();
         let (pass, at) = match (f[0], f.get(2).copied()) {
@@ -85,9 +99,19 @@ pub fn travel_points(argument: &str) -> Vec<TravelPoint> {
             }
             _ => panic!("unknown travel record {line}"),
         };
+        assert_eq!(
+            f.len(),
+            at + if pass == TravelPass::Independent { 8 } else { 9 },
+            "{line}"
+        );
         points.push(TravelPoint {
             pass,
             position_um: number(at),
+            plateau_um: if pass == TravelPass::Independent {
+                number(at)
+            } else {
+                number(at + 8)
+            },
             fit: f[at + 1] == "1",
             setup: ReadoutSetup {
                 mode:  if f[1] == "separate" {
@@ -105,7 +129,5 @@ pub fn travel_points(argument: &str) -> Vec<TravelPoint> {
             samples: Vec::new(),
         });
     }
-    assert_eq!(points.len(), if argument == "travel" { 28 } else { 56 });
-    assert!(points.iter().all(|p| p.samples.len() == LUT_LEN));
     points
 }

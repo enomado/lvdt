@@ -9,7 +9,7 @@ from linear_reference import reference
 from midpoint_study import Circuit
 from physical_firmware_study import (
     ADC_SAMPLES, INSIDE_PERIOD_STEP_OFFSETS, Case, FREQUENCY_HZ,
-    excitation_transition, fundamental, sampled, solve, transition_adc_period,
+    excitation_transition, fundamental, sampled, solve, transition_adc_period, travel_passes,
 )
 
 
@@ -274,6 +274,23 @@ class PhysicalFirmwareTests(unittest.TestCase):
                 # Voltage still exists on the sensor side of the broken lead.
                 self.assertGreater(max(abs(s.secondary_v[0]) for s in period.samples), .001)
                 self.assertTrue(all(v[0] == 0 for v in sampled(case)))
+
+    def test_travel_passes_backlash_moves_the_core_on_the_way_down(self):
+        # Short travel for runtime: up through 0, 5 and 10 um, then down with
+        # 5 um of backlash, the core at 15, 10 and 5 um.
+        history = travel_passes("midpoint", backlash_um=5, xs=(0, 5, 10))
+        self.assertEqual([(d, plateau, case.x_um) for d, plateau, case, _, _ in history],
+                         [("up", 0, 0), ("up", 5, 5), ("up", 10, 10),
+                          ("down", 10, 15), ("down", 5, 10), ("down", 0, 5)])
+        ratio = {(d, case.x_um): fundamental(v[0] for v in values)/fundamental(v[1] for v in values)
+                 for d, _, case, values, _ in history}
+        # The core reached from above reads as the core reached from below at
+        # the same position: the history leaves only the convergence error.
+        for x in (5, 10):
+            self.assertLess(abs(ratio["down", x] - ratio["up", x]), 1e-6*abs(ratio["up", x]))
+        # The down plateau 5 um reads the core 5 um higher.
+        shift = abs(ratio["down", 10] - ratio["up", 5])
+        self.assertGreater(shift, 0.2*abs(ratio["up", 5]))
 
 
 if __name__ == "__main__":
