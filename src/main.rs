@@ -459,9 +459,34 @@ mod app {
 }
 
 #[cfg(not(target_arch = "arm"))]
+mod adc_capture;
+#[cfg(not(target_arch = "arm"))]
 mod adc_replay;
 
 #[cfg(not(target_arch = "arm"))]
 fn main() -> std::process::ExitCode {
-    adc_replay::main()
+    use std::io::{
+        self,
+        Write,
+    };
+    use std::process::ExitCode;
+
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut out = io::stdout().lock();
+    let result = match args.as_slice() {
+        [command, rest @ ..] if command == "adc-replay" => adc_replay::run(rest, &mut out),
+        [command, rest @ ..] if command == "adc-capture" => adc_capture::run(rest, &mut out),
+        _ if args.is_empty() || args == ["--help"] => {
+            writeln!(out, "{}\n\n{}", adc_replay::USAGE, adc_capture::USAGE).map_err(Into::into)
+        }
+        _ => Err("неизвестная команда, см. lvdt --help".into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            let command = args.first().and_then(|arg| arg.to_str()).unwrap_or("lvdt");
+            eprintln!("{command}: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }

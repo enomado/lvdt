@@ -26,9 +26,9 @@ pub const PACKET_BYTES: usize = 64;
 const ADC_QUEUE_CAPACITY: usize = 80;
 const ADC_RESUME_AT: usize = 8;
 const STATUS_INTERVAL: u32 = 64;
-const ADC_RECORD_BYTES: usize = 6 + 4 * LUT_LEN;
+pub const ADC_RECORD_BYTES: usize = 6 + 4 * LUT_LEN;
 const MAX_PAYLOAD: usize = 1 + ADC_RECORD_BYTES;
-const WIRE_BYTES: usize = MAX_PAYLOAD + MAX_PAYLOAD / 254 + 2;
+pub const WIRE_BYTES: usize = MAX_PAYLOAD + MAX_PAYLOAD / 254 + 2;
 
 pub type AdcQueue = Queue<AdcRecord, { ADC_QUEUE_CAPACITY + 1 }>;
 pub type SampleQueue = Queue<SampleRecord, 9>;

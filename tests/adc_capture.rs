@@ -1,0 +1,188 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{
+    Command,
+    Stdio,
+};
+use std::time::Duration;
+
+use lvdt::iq::{
+    DemodulatedSample,
+    pack_dual_adc,
+};
+use lvdt::lut::{
+    ADC_MID_SCALE,
+    SINE_LUT_I16,
+};
+use lvdt::pga::PgaGain;
+use lvdt::sampling::{
+    AdcSampleBuffer,
+    DmaEvent,
+    DmaLoss,
+};
+use lvdt::usb_cdc::stream::{
+    self,
+    AdcQueue,
+    InPacket,
+    SampleQueue,
+    StreamLink,
+    WIRE_BYTES,
+    Writer,
+};
+use serialport::{
+    SerialPort,
+    TTYPort,
+};
+
+struct TempDirectory(PathBuf);
+
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn drain(writer: &mut Writer<'_>, wire: &mut Vec<u8>) {
+    loop {
+        let before = wire.len();
+        writer.advance(InPacket::Idle, |packet| {
+            wire.extend_from_slice(packet);
+            true
+        });
+        if wire.len() == before {
+            break;
+        }
+    }
+}
+
+fn period(a: i32, b: i32) -> AdcSampleBuffer {
+    SINE_LUT_I16.map(|sine| {
+        let sample = |divisor| (ADC_MID_SCALE as i32 + i32::from(sine) / divisor) as u16;
+        pack_dual_adc(sample(a), sample(b))
+    })
+}
+
+fn fixture() -> (Vec<u8>, Vec<u8>) {
+    let link = StreamLink::new();
+    let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
+    let (mut capture, mut writer) = stream::split(&link, &mut adc, &mut samples);
+    let mut wire = Vec::new();
+    let mut expected_adc = Vec::new();
+    let x2 = PgaGain::X2;
+    let x4 = PgaGain::X4;
+    let before = period(4, 2);
+    let after = period(2, 4);
+
+    // Two blocks are lost before the first status. Then a gain change and
+    // two different sources of loss exercise the writer used by usb_writer.
+    for _ in 0..2 {
+        assert!(!capture.record_dma(DmaEvent::Ready(&before), (x2, x2)));
+    }
+    link.set_open(true);
+    for number in 3u32..=202 {
+        if number == 69 {
+            capture.gain_changed();
+        }
+        if number == 135 {
+            link.set_open(false);
+            assert!(!capture.record_dma(DmaEvent::Ready(&after), (x4, x4)));
+            continue;
+        }
+        if number == 136 {
+            assert!(!capture.record_dma(DmaEvent::Lost(DmaLoss::Overrun), (x4, x4)));
+            link.set_open(true);
+            continue;
+        }
+        let (words, gain) = if number < 69 { (&before, x2) } else { (&after, x4) };
+        assert!(capture.record_dma(DmaEvent::Ready(words), (gain, gain)));
+        if number == 68 {
+            assert!(capture.record_sample(DemodulatedSample {
+                sequence: 68,
+                ..Default::default()
+            }));
+        }
+        drain(&mut writer, &mut wire);
+
+        expected_adc.extend(number.to_le_bytes());
+        let mixed = if matches!(number, 69 | 70) { 0x80 } else { 0 };
+        expected_adc.extend([gain.as_num() | mixed, gain.as_num()]);
+        for &word in words {
+            expected_adc.extend(word.to_le_bytes());
+        }
+    }
+    (wire, expected_adc)
+}
+
+#[test]
+fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
+    let path = std::env::temp_dir().join(format!("lvdt-adc-capture-{}", std::process::id()));
+    fs::create_dir(&path).unwrap();
+    let temp = TempDirectory(path);
+    let (wire, expected_adc) = fixture();
+
+    let wire_path = temp.0.join("stream.cobs");
+    // Include an invalid COBS run, an oversized record and a partial tail.
+    // The next delimiter must restore framing without changing the ADC file.
+    let broken_wire = [&[5, 42, 0][..], &[1; WIRE_BYTES], &[0], &wire, &[4, 42]].concat();
+    fs::write(&wire_path, broken_wire).unwrap();
+    let captured_file = temp.0.join("file.adc");
+    let from_file = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["adc-capture", "separate", "--file"])
+        .arg(&wire_path)
+        .arg(&captured_file)
+        .output()
+        .unwrap();
+    assert!(from_file.status.success(), "{from_file:?}");
+    assert_eq!(fs::read(&captured_file).unwrap(), expected_adc);
+    assert_eq!(
+        from_file.stderr,
+        b"usb adc_blocks=198 malformed_records=2 truncated_record=true dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n"
+    );
+
+    let (mut master, slave) = TTYPort::pair().unwrap();
+    master.set_timeout(Duration::from_secs(3)).unwrap();
+    let captured_port = temp.0.join("port.adc");
+    let child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args([
+            "adc-capture",
+            "separate",
+            "--port",
+            &slave.name().unwrap(),
+            "--blocks",
+            "198",
+        ])
+        .arg(&captured_port)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for chunk in wire.chunks(79) {
+        master.write_all(chunk).unwrap();
+    }
+    let from_port = child.wait_with_output().unwrap();
+    assert!(from_port.status.success(), "{from_port:?}");
+    assert_eq!(fs::read(&captured_port).unwrap(), expected_adc);
+    assert_eq!(
+        from_port.stderr,
+        b"usb adc_blocks=198 malformed_records=0 truncated_record=false dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n"
+    );
+
+    let replay = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["adc-replay", "separate", "--block-gains"])
+        .arg(&captured_port)
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(from_file.stdout, replay.stdout);
+    assert_eq!(from_port.stdout, replay.stdout);
+    let stdout = String::from_utf8(replay.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert!(lines[0].starts_with("frame block=68 sequence=66 mode=Separate gain_a=2 gain_b=2 ratio=+"));
+    assert!(lines[1].starts_with("frame block=134 sequence=132 mode=Separate gain_a=4 gain_b=4 ratio=-"));
+    assert_eq!(lines[2], "unavailable reason=Gap first_missing=135 missing=2");
+    assert!(lines[3].starts_with("frame block=202 sequence=198 mode=Separate gain_a=4 gain_b=4 ratio=-"));
+}

@@ -13,7 +13,6 @@ use std::io::{
     Write,
 };
 use std::path::Path;
-use std::process::ExitCode;
 
 use lvdt::agc::GainControl;
 use lvdt::firmware::{
@@ -50,7 +49,7 @@ use lvdt::sampling::{
 };
 use lvdt::usb_cdc::MIXED_GAIN_FLAG;
 
-const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> [калибровка] <gain-a gain-b|--block-gains> <файл|->\n\
+pub const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> [калибровка] <gain-a gain-b|--block-gains> <файл|->\n\
                      Для midpoint-synthetic: --synthetic-calibration <вольт-на-отсчёт-A> <вольт-на-отсчёт-B> <фаза-в-радианах>.\n\
                      Ступени PGA: 2, 4, 8, 16, 32, 64. Дефис читает stdin. Формат и пример в docs/ADC_REPLAY.md.";
 
@@ -63,12 +62,12 @@ const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
 struct BlockNumber(u32);
 
 #[derive(Clone, Copy)]
-struct RecordedGain {
+pub struct RecordedGain {
     a: PgaGain,
     b: PgaGain,
 }
 
-enum RecordingGains {
+pub enum RecordingGains {
     Fixed(RecordedGain),
     PerBlock,
 }
@@ -125,44 +124,35 @@ impl GainControl for RecordedGain {
     }
 }
 
-pub fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("adc-replay: {error}");
-            ExitCode::FAILURE
-        }
+pub struct ReplayMode {
+    mode:    ReadoutMode,
+    profile: Option<MidpointProfile>,
+}
+
+impl ReplayMode {
+    pub fn parse<'a>(args: &'a [OsString], usage: &str) -> Result<(Self, &'a [OsString]), Box<dyn Error>> {
+        let [mode, rest @ ..] = args else {
+            return Err(usage.into());
+        };
+        let (mode, profile, rest) = match mode.to_str() {
+            Some("separate") => (ReadoutMode::Separate, None, rest),
+            Some("midpoint") => (ReadoutMode::Midpoint, readout_config::midpoint_profile(), rest),
+            Some("midpoint-synthetic") => {
+                let (profile, rest) = synthetic_profile(rest)?;
+                (ReadoutMode::Midpoint, Some(profile), rest)
+            }
+            _ => return Err(format!("неизвестный режим {mode:?}\n{usage}").into()),
+        };
+        Ok((Self { mode, profile }, rest))
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    let mut out = io::stdout().lock();
-    if args.is_empty() || args == ["--help"] || args == ["adc-replay", "--help"] {
+pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>> {
+    if args == ["--help"] {
         writeln!(out, "{USAGE}")?;
         return Ok(());
     }
-    let [command, mode, recording @ ..] = args.as_slice() else {
-        return Err(USAGE.into());
-    };
-    if command != "adc-replay" {
-        return Err(USAGE.into());
-    }
-    let (mode, profile, recording) = match mode.to_str() {
-        Some("separate") => (ReadoutMode::Separate, None, recording),
-        Some("midpoint") => {
-            (
-                ReadoutMode::Midpoint,
-                readout_config::midpoint_profile(),
-                recording,
-            )
-        }
-        Some("midpoint-synthetic") => {
-            let (profile, recording) = synthetic_profile(recording)?;
-            (ReadoutMode::Midpoint, Some(profile), recording)
-        }
-        _ => return Err(format!("неизвестный режим {mode:?}\n{USAGE}").into()),
-    };
+    let (mode, recording) = ReplayMode::parse(args, USAGE)?;
     let (gains, path) = match recording {
         [option, path] if option == "--block-gains" => (RecordingGains::PerBlock, path),
         [gain_a, gain_b, path] => {
@@ -176,13 +166,12 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => return Err(USAGE.into()),
     };
-    let mut firmware = Firmware::new(SMOOTHING_BLOCKS, profile);
     if path == "-" {
-        replay(io::stdin().lock(), &mut out, &mut firmware, mode, gains)?;
+        replay(io::stdin().lock(), &mut *out, mode, gains)?;
     } else {
         let path = Path::new(path);
         let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        replay(BufReader::new(file), &mut out, &mut firmware, mode, gains)?;
+        replay(BufReader::new(file), &mut *out, mode, gains)?;
     }
     out.flush()?;
     Ok(())
@@ -242,13 +231,14 @@ fn synthetic_profile(args: &[OsString]) -> Result<(MidpointProfile, &[OsString])
     Ok((profile, recording))
 }
 
-fn replay(
+pub fn replay(
     mut input: impl BufRead,
     mut output: impl Write,
-    firmware: &mut Firmware,
-    mode: ReadoutMode,
+    mode: ReplayMode,
     gains: RecordingGains,
 ) -> io::Result<()> {
+    let ReplayMode { mode, profile } = mode;
+    let mut firmware = Firmware::new(SMOOTHING_BLOCKS, profile);
     let mut previous: Option<BlockNumber> = None;
     let mut has_frame = false;
     let mut payload = [0; size_of::<AdcSampleBuffer>()];
