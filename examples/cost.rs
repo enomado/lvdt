@@ -61,8 +61,11 @@ mod target {
         ReadyBlock,
         snapshot,
     };
-    use lvdt::usb_cdc::format_sample;
     use lvdt::usb_cdc::stream::LINE_BYTES;
+    use lvdt::usb_cdc::{
+        BlockNumber,
+        format_sample,
+    };
     use stm32g4xx_hal as _;
 
     const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
@@ -194,7 +197,13 @@ mod target {
             let (n, _) = count(|| {
                 let mut text = heapless::String::<LINE_BYTES>::new();
                 let position = black_box(&frame).position(black_box(&scale));
-                format_sample(frame.window.sample, Some(position), &mut text).unwrap();
+                format_sample(
+                    frame.window.sample,
+                    BlockNumber(u32::MAX),
+                    Some(position),
+                    &mut text,
+                )
+                .unwrap();
                 text
             });
             line.add(n);

@@ -10,6 +10,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use lvdt::firmware::ReadoutFrame;
 use lvdt::measurement::ElectricalReading;
 use lvdt::mechanical_scale::{
     Axis,
@@ -22,6 +23,7 @@ use lvdt::mechanical_scale::{
     Micrometers,
     Normalized,
     Polynomial,
+    PositionUnavailable,
     ScaleError,
     horner,
 };
@@ -357,6 +359,12 @@ impl Calibration {
             Some(position) => write!(out, " position_um={:+.6}", position.0),
             None => write!(out, " position_unavailable=OutsideCalibration"),
         }
+    }
+
+    /// Position of a frame as the board computes it under the scale
+    /// generated from this table.
+    pub fn position(&self, frame: &ReadoutFrame) -> Result<Micrometers, PositionUnavailable> {
+        frame.position(&self.scale)
     }
 
     /// Position of an electrical readout of this axis, or None outside the

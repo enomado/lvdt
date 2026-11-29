@@ -11,6 +11,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::ops::Range;
 use std::path::{
     Path,
     PathBuf,
@@ -34,6 +35,7 @@ use lvdt::measurement::{
     ExcitationEvidence,
     SensorIntegrity,
 };
+use lvdt::mechanical_scale::MechanicalScale;
 use lvdt::pga::PgaGain;
 use lvdt::sampling::{
     AdcSampleBuffer,
@@ -48,6 +50,7 @@ use lvdt::usb_cdc::stream::{
     Writer,
 };
 use lvdt::usb_cdc::{
+    BlockNumber,
     MIXED_GAIN_FLAG,
     format_sample,
 };
@@ -126,14 +129,18 @@ struct Board {
     /// Blocks acquired across a PGA change or in its quarantine.
     mixed:     Vec<u32>,
     gains:     Vec<(u32, PgaGain)>,
+    /// Blocks the full ADC queue dropped instead of sending.
+    dropped:   Vec<u32>,
 }
 
 /// The loop of `adc_dma` in src/main.rs on a model of the bench: the core
-/// stands on plateaus up the travel and back down, three times.
-fn run_board() -> Board {
+/// stands on plateaus up the travel and back down, three times. The board
+/// converts frames with `mechanical`. While the block number is in `stall`
+/// the host reads nothing, so the ADC queue fills and drops blocks.
+fn run_board(mechanical: Option<MechanicalScale>, stall: Range<u32>) -> Board {
     let link = StreamLink::new();
     let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
-    let (mut capture, mut writer) = stream::split(&link, &mut adc, &mut samples, None);
+    let (mut capture, mut writer) = stream::split(&link, &mut adc, &mut samples, mechanical);
     link.set_open(true);
     let mut firmware = Firmware::new(SMOOTHING_BLOCKS, None);
     let mut pga = BoardPga(PgaGain::X4, PgaGain::X4);
@@ -148,6 +155,7 @@ fn run_board() -> Board {
         frames:    Vec::new(),
         mixed:     Vec::new(),
         gains:     Vec::new(),
+        dropped:   Vec::new(),
     };
     let mut in_flight = None;
     let mut number = 0;
@@ -172,15 +180,18 @@ fn run_board() -> Board {
                 let block = period(actual + offset, amplitude, before, acquired, switch);
                 let event = DmaEvent::Ready(&block);
                 let outcome = firmware.push_dma(event, &mut pga, ReadoutMode::Separate, evidence);
-                assert!(capture.record_dma(event, acquired));
-                let mixed = board.mixed.contains(&number);
-                board.recording.extend(number.to_le_bytes());
-                board.recording.extend([
-                    acquired.0.as_num() | if mixed { MIXED_GAIN_FLAG } else { 0 },
-                    acquired.1.as_num(),
-                ]);
-                for word in block {
-                    board.recording.extend(word.to_le_bytes());
+                if capture.record_dma(event, acquired) {
+                    let mixed = board.mixed.contains(&number);
+                    board.recording.extend(number.to_le_bytes());
+                    board.recording.extend([
+                        acquired.0.as_num() | if mixed { MIXED_GAIN_FLAG } else { 0 },
+                        acquired.1.as_num(),
+                    ]);
+                    for word in block {
+                        board.recording.extend(word.to_le_bytes());
+                    }
+                } else {
+                    board.dropped.push(number);
                 }
                 if let DmaEvent::Ready(frame) = outcome {
                     if acquired != (pga.0, pga.1) {
@@ -192,7 +203,9 @@ fn run_board() -> Board {
                     assert!(capture.record_frame(&frame));
                     board.frames.push((number, frame));
                 }
-                drain(&mut writer, &mut board.wire);
+                if !stall.contains(&number) {
+                    drain(&mut writer, &mut board.wire);
+                }
             }
         }
     }
@@ -227,7 +240,8 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 #[test]
 fn bench_path_from_board_stream_to_generated_scale() {
-    let board = run_board();
+    let board = run_board(None, 0..0);
+    assert!(board.dropped.is_empty());
     let gains: Vec<_> = board.gains.iter().map(|(_, gain)| gain.as_num()).collect();
     assert_eq!(gains, [8, 4], "AGC: {:?}", board.gains);
     let directory = std::env::temp_dir().join(format!("lvdt-rehearsal-{}", std::process::id()));
@@ -421,6 +435,15 @@ fn bench_path_from_board_stream_to_generated_scale() {
         .output()
         .unwrap();
     assert!(host.status.success(), "{host:?}");
+    // The board ran without a scale: its lines carry no position.
+    let check = text(host.stderr.clone());
+    assert!(
+        check.contains(&format!(
+            "mechanical_lines matched=0 mismatched=0 unmatched=0 other_axis=0 without_position={}\n",
+            board.frames.len()
+        )),
+        "{check}"
+    );
     let host: Vec<(u32, String)> = text(host.stdout)
         .lines()
         .filter_map(|line| {
@@ -439,7 +462,13 @@ fn bench_path_from_board_stream_to_generated_scale() {
         .filter(|(_, frame)| frame.reading.is_ok())
         .map(|(number, frame)| {
             let mut line = heapless::String::<{ stream::LINE_BYTES }>::new();
-            format_sample(frame.window.sample, Some(frame.position(&scale)), &mut line).unwrap();
+            format_sample(
+                frame.window.sample,
+                BlockNumber(*number),
+                Some(frame.position(&scale)),
+                &mut line,
+            )
+            .unwrap();
             (*number, line.trim_end().rsplit(' ').next().unwrap().to_owned())
         })
         .collect();
@@ -469,4 +498,102 @@ fn bench_path_from_board_stream_to_generated_scale() {
         worst[1]
     );
     assert!(worst[0] < 0.2 && worst[1] < 0.2, "{worst:?}");
+
+    // 6. The board flashed with this scale runs the bench again, and the
+    // host stalls for 200 blocks inside the third plateau of the second
+    // cycle. The capture with the same table recomputes the window of
+    // every line `M` and finds the board's position in each window that
+    // reached it whole.
+    let stall = 4 * PLATEAU_BLOCKS + 3 * PLATEAU_BLOCKS + 100..4 * PLATEAU_BLOCKS + 3 * PLATEAU_BLOCKS + 300;
+    let calibrated = run_board(Some(scale), stall.clone());
+    assert!(!calibrated.dropped.is_empty());
+    assert!(
+        calibrated
+            .dropped
+            .iter()
+            .all(|block| (stall.start..=stall.end).contains(block)),
+        "{:?}",
+        calibrated.dropped
+    );
+    let whole = |block: u32| {
+        !calibrated
+            .dropped
+            .iter()
+            .any(|lost| (block + 1 - SMOOTHING_BLOCKS..=block).contains(lost))
+    };
+    let expected_matched = calibrated
+        .frames
+        .iter()
+        .filter(|(block, _)| whole(*block))
+        .count();
+    let expected_unmatched = calibrated.frames.len() - expected_matched;
+    assert!(expected_unmatched >= 3, "{expected_unmatched}");
+    let capture = |table: &Path, name: &str| {
+        let (mut master, slave) = TTYPort::pair().unwrap();
+        master.set_timeout(Duration::from_secs(3)).unwrap();
+        let blocks = (calibrated.recording.len() / (6 + 4 * LUT_LEN)).to_string();
+        let child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+            .args(["adc-capture", "separate", "--mechanical"])
+            .arg(table)
+            .args(["--port", &slave.name().unwrap(), "--blocks", &blocks])
+            .arg(path(name))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        for chunk in calibrated.wire.chunks(4096) {
+            master.write_all(chunk).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    let same = capture(&path("travel.txt"), "calibrated.adc");
+    assert!(same.status.success(), "{same:?}");
+    assert!(fs::read(path("calibrated.adc")).unwrap() == calibrated.recording);
+    let check = text(same.stderr);
+    assert!(
+        check.contains(&format!(
+            "mechanical_lines matched={expected_matched} mismatched=0 unmatched={expected_unmatched} \
+             other_axis=0 without_position=0\n"
+        )),
+        "{check}"
+    );
+    eprintln!("{check}");
+    // The replay restarts its windows after the gap, so it reports other
+    // windows than the board around the stall; the check compares the
+    // board's own windows.
+    assert!(text(same.stdout).contains("unavailable reason=Gap "));
+
+    // A host table of another degree reads the same windows differently:
+    // the capture names the lines and fails after the replay.
+    let line_plan = plan.replacen("degree=5", "degree=1", 1);
+    fs::write(path("plateaus-line.txt"), &line_plan).unwrap();
+    let line = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["mechanical-points", "separate", "--plateaus"])
+        .arg(path("plateaus-line.txt"))
+        .args(["--max-spread", "0.0002", "--block-gains"])
+        .arg(path("capture.adc"))
+        .arg(path("line.txt"))
+        .output()
+        .unwrap();
+    assert!(line.status.success(), "{line:?}");
+    let other = capture(&path("line.txt"), "other.adc");
+    assert!(!other.status.success(), "{other:?}");
+    assert!(!other.stdout.is_empty(), "кадры replay выводятся до ошибки");
+    let check = text(other.stderr);
+    let summary = check
+        .lines()
+        .find(|line| line.starts_with("mechanical_lines "))
+        .unwrap();
+    let mismatched: usize = field(summary, "mismatched=").unwrap().parse().unwrap();
+    let matched: usize = field(summary, "matched=").unwrap().parse().unwrap();
+    assert!(mismatched > expected_matched / 2, "{check}");
+    assert_eq!(matched + mismatched, expected_matched, "{check}");
+    assert!(check.contains("\nmechanical_mismatch block="), "{check}");
+    eprintln!("{check}");
+    assert!(
+        check.contains(&format!(
+            "положение платы расходится с пересчётом хоста в {mismatched} из {expected_matched} сопоставленных строк M"
+        )),
+        "{check}"
+    );
 }

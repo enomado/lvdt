@@ -21,6 +21,7 @@ use crate::sampling::{
     DmaEvent,
 };
 use crate::usb_cdc::{
+    BlockNumber,
     MIXED_GAIN_FLAG,
     format_sample,
 };
@@ -87,9 +88,6 @@ impl StreamLink {
     }
 }
 
-#[derive(Clone, Copy, Default)]
-struct BlockNumber(u32);
-
 pub struct AdcRecord {
     session: Session,
     number:  BlockNumber,
@@ -100,6 +98,8 @@ pub struct AdcRecord {
 /// A published frame. The writer converts it to µm, outside the DMA handler.
 pub struct SampleRecord {
     session: Session,
+    /// `A` number of the window's last block.
+    block:   BlockNumber,
     frame:   ReadoutFrame,
 }
 
@@ -208,6 +208,8 @@ impl Capture<'_> {
         self.transition = TRANSITION_BLOCKS;
     }
 
+    /// Call after `record_dma` for the block that completed the frame, so
+    /// the line names that block's `A` number.
     pub fn record_frame(&mut self, frame: &ReadoutFrame) -> bool {
         let session = self.link.session();
         session.is_open()
@@ -215,6 +217,7 @@ impl Capture<'_> {
                 .samples
                 .enqueue(SampleRecord {
                     session,
+                    block: self.number,
                     frame: *frame,
                 })
                 .is_ok()
@@ -287,7 +290,7 @@ impl Writer<'_> {
             // bounded by `mechanical_scale::BISECTION_STEPS`.
             let position = self.mechanical.as_ref().map(|scale| frame.position(scale));
             let mut line = heapless::String::<LINE_BYTES>::new();
-            format_sample(frame.window.sample, position, &mut line)
+            format_sample(frame.window.sample, record.block, position, &mut line)
                 .expect("measurement line fits LINE_BYTES");
             self.record.encode(false, b'M', |cobs| cobs.push(line.as_bytes()));
         } else if let Some(block) = self.adc.peek() {

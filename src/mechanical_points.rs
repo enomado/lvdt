@@ -20,9 +20,9 @@ use lvdt::mechanical_scale::{
     ElectricalValue,
     Micrometers,
 };
+use lvdt::usb_cdc::BlockNumber;
 
 use crate::adc_replay::{
-    BlockNumber,
     ReplayEvent,
     ReplayMode,
     open_recording,

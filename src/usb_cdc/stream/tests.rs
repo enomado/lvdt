@@ -119,7 +119,9 @@ fn records_measurements_and_raw_blocks_after_offline_losses() {
     let records = decode(&wire);
     assert_eq!(records.len(), 5);
     assert_eq!(records[0], b"S\x01\0\0\0");
-    assert_eq!(records[1], b"M4 0.000 0.0 0.000 0.0\r\n");
+    // The frame names the `A` number of the block recorded before it, the
+    // last of 3..=5 after the offline block 1 and the DMA loss 2.
+    assert_eq!(records[1], b"M4 0.000 0.0 0.000 0.0 block=5\r\n");
     for (index, record) in records[2..].iter().enumerate() {
         assert_eq!(number(record), 3 + index as u32);
         assert_eq!(&record[5..7], &[if index < 2 { 0x84 } else { 4 }, 8]);
@@ -176,6 +178,7 @@ fn measurement_lines_carry_the_position_of_a_calibrated_board() {
     };
     format_sample(
         extreme,
+        BlockNumber(u32::MAX),
         Some(Ok(mechanical_scale::Micrometers(-mechanical_scale::MAX_TRAVEL.0))),
         &mut line,
     )

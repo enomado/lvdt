@@ -33,8 +33,11 @@ use lvdt::sampling::{
     AdcSampleBuffer,
     DmaEvent,
 };
-use lvdt::usb_cdc::format_sample;
 use lvdt::usb_cdc::stream::LINE_BYTES;
+use lvdt::usb_cdc::{
+    BlockNumber,
+    format_sample,
+};
 
 fn adc_word(k: usize, amplitude_a: f64, amplitude_b: f64) -> u32 {
     let sine = (TAU * k as f64 / LUT_LEN as f64).sin();
@@ -729,7 +732,13 @@ fn firmware_scale_inverts_live_frames_like_adc_replay() {
                 // says NoReading.
                 let position = frame.position(&scale);
                 let mut line = heapless::String::<LINE_BYTES>::new();
-                format_sample(frame.window.sample, Some(position), &mut line).unwrap();
+                format_sample(
+                    frame.window.sample,
+                    BlockNumber(index as u32 + 1),
+                    Some(position),
+                    &mut line,
+                )
+                .unwrap();
                 let field = line.trim_end().rsplit(' ').next().unwrap().to_owned();
                 let (top, bottom) = format_screen(&frame, ScreenMode::Position, Some(&scale));
                 let Ok(_) = frame.reading else {

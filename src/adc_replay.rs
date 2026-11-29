@@ -48,7 +48,10 @@ use lvdt::sampling::{
     DmaEvent,
     DmaLoss,
 };
-use lvdt::usb_cdc::MIXED_GAIN_FLAG;
+use lvdt::usb_cdc::{
+    BlockNumber,
+    MIXED_GAIN_FLAG,
+};
 
 use crate::bench_profile;
 use crate::mechanical::Calibration;
@@ -58,14 +61,12 @@ pub const USAGE: &str = "Использование: lvdt adc-replay <separate|m
                      Для midpoint-synthetic: --synthetic-calibration <вольт-на-отсчёт-A> <вольт-на-отсчёт-B> <фаза-в-радианах>.\n\
                      Ступени PGA: 2, 4, 8, 16, 32, 64. Дефис читает stdin. Формат и пример в docs/ADC_REPLAY.md.";
 
-const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
+/// Diagnostic evidence of a recorded block: the board has no independent
+/// excitation or sensor check, so its frames carry the same.
+pub const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
     excitation: ExcitationEvidence::Unverified,
     sensor:     SensorIntegrity::Unverified,
 };
-
-/// Number of a DMA block in a recording; numbers increase strictly from 1.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct BlockNumber(pub u32);
 
 /// What a recording yields, in block order.
 pub enum ReplayEvent {
@@ -211,6 +212,16 @@ impl ReplayMode {
 
     pub fn has_mechanical(&self) -> bool {
         self.mechanical.is_some()
+    }
+
+    /// With `--mechanical`: a controller of this mode and profile that
+    /// recomputes single windows (`Firmware::measure_blocks`), and the
+    /// table that converts them.
+    pub fn window_check(&self) -> Option<(Firmware, &Calibration)> {
+        let calibration = self.mechanical.as_ref()?;
+        let mut firmware = Firmware::new(SMOOTHING_BLOCKS, self.profile);
+        firmware.select_mode(self.mode);
+        Some((firmware, calibration))
     }
 
     /// Readout mode and electrical profile for `replay_events`.
@@ -367,22 +378,13 @@ pub fn replay_events(
 ) -> io::Result<bool> {
     let mut firmware = Firmware::new(SMOOTHING_BLOCKS, profile);
     let mut previous: Option<BlockNumber> = None;
-    let mut payload = [0; size_of::<AdcSampleBuffer>()];
     let mut block: AdcSampleBuffer = [0; lvdt::lut::LUT_LEN];
-    while !input.fill_buf()?.is_empty() {
-        let mut number = [0; size_of::<u32>()];
-        read_record_part(&mut input, &mut number, || "TruncatedBlockNumber".into())?;
-        let number = BlockNumber(u32::from_le_bytes(number));
-        if number.0 == 0 || previous.is_some_and(|last| number <= last) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "InvalidBlockNumber block={} (номера должны строго возрастать от 1)",
-                    number.0
-                ),
-            ));
-        }
-        let (mut pga, mixed) = gains.read_block(&mut input, number)?;
+    while let Some(RecordHeader {
+        number,
+        mut pga,
+        mixed,
+    }) = read_header(&mut input, &gains, previous)?
+    {
         if let Some(last) = previous {
             if number.0 - last.0 > 1 {
                 firmware.push_dma(DmaEvent::Lost(DmaLoss::Overrun), &mut pga, mode, EVIDENCE);
@@ -392,10 +394,7 @@ pub fn replay_events(
                 })?;
             }
         }
-        let expected = payload.len();
-        read_record_part(&mut input, &mut payload, || {
-            format!("TruncatedBlock block={} expected_bytes={expected}", number.0)
-        })?;
+        read_words(&mut input, number, &mut block)?;
         previous = Some(number);
         if mixed {
             firmware.discard_mixed_dma_block(&pga, mode).map_err(|_| {
@@ -406,14 +405,81 @@ pub fn replay_events(
             })?;
             continue;
         }
-        for (sample, word) in block.iter_mut().zip(payload.chunks_exact(size_of::<u32>())) {
-            *sample = u32::from_le_bytes(word.try_into().unwrap());
-        }
         if let DmaEvent::Ready(frame) = firmware.push_dma(DmaEvent::Ready(&block), &mut pga, mode, EVIDENCE) {
             on_event(ReplayEvent::Frame(number, frame))?;
         }
     }
     Ok(previous.is_some())
+}
+
+/// A block of a recording with the PGA pair it was acquired at.
+pub struct RecordedBlock {
+    pub number: BlockNumber,
+    pub gains:  (PgaGain, PgaGain),
+    pub mixed:  bool,
+    pub words:  AdcSampleBuffer,
+}
+
+/// All blocks of a recording, checked like `replay_events` checks them.
+pub fn read_blocks(mut input: impl BufRead, gains: &RecordingGains) -> io::Result<Vec<RecordedBlock>> {
+    let mut blocks = Vec::new();
+    let mut previous = None;
+    while let Some(header) = read_header(&mut input, gains, previous)? {
+        let mut words = [0; lvdt::lut::LUT_LEN];
+        read_words(&mut input, header.number, &mut words)?;
+        previous = Some(header.number);
+        blocks.push(RecordedBlock {
+            number: header.number,
+            gains: (header.pga.a, header.pga.b),
+            mixed: header.mixed,
+            words,
+        });
+    }
+    Ok(blocks)
+}
+
+struct RecordHeader {
+    number: BlockNumber,
+    pga:    RecordedGain,
+    mixed:  bool,
+}
+
+/// Number and gains of the next record, or None at the end of the input.
+/// Numbers must increase strictly from 1.
+fn read_header(
+    input: &mut impl BufRead,
+    gains: &RecordingGains,
+    previous: Option<BlockNumber>,
+) -> io::Result<Option<RecordHeader>> {
+    if input.fill_buf()?.is_empty() {
+        return Ok(None);
+    }
+    let mut number = [0; size_of::<u32>()];
+    read_record_part(input, &mut number, || "TruncatedBlockNumber".into())?;
+    let number = BlockNumber(u32::from_le_bytes(number));
+    if number.0 == 0 || previous.is_some_and(|last| number <= last) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "InvalidBlockNumber block={} (номера должны строго возрастать от 1)",
+                number.0
+            ),
+        ));
+    }
+    let (pga, mixed) = gains.read_block(input, number)?;
+    Ok(Some(RecordHeader { number, pga, mixed }))
+}
+
+fn read_words(input: &mut impl BufRead, number: BlockNumber, block: &mut AdcSampleBuffer) -> io::Result<()> {
+    let mut payload = [0; size_of::<AdcSampleBuffer>()];
+    let expected = payload.len();
+    read_record_part(input, &mut payload, || {
+        format!("TruncatedBlock block={} expected_bytes={expected}", number.0)
+    })?;
+    for (sample, word) in block.iter_mut().zip(payload.chunks_exact(size_of::<u32>())) {
+        *sample = u32::from_le_bytes(word.try_into().unwrap());
+    }
+    Ok(())
 }
 
 fn read_record_part(

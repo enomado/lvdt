@@ -55,6 +55,7 @@ use lvdt::pga::PgaGain;
 use lvdt::sampling::DmaEvent;
 use lvdt::usb_cdc::stream::LINE_BYTES;
 use lvdt::usb_cdc::{
+    BlockNumber,
     MIXED_GAIN_FLAG,
     format_sample,
 };
@@ -218,10 +219,17 @@ fn field(line: &str, key: &str) -> f64 {
         .unwrap()
 }
 
-/// Field that ends the board's USB CDC line `M` for a frame.
+/// Field that ends the board's USB CDC line `M` for a frame. The block
+/// number does not enter the field.
 fn line_position(frame: &ReadoutFrame, scale: &MechanicalScale) -> String {
     let mut line = heapless::String::<LINE_BYTES>::new();
-    format_sample(frame.window.sample, Some(frame.position(scale)), &mut line).unwrap();
+    format_sample(
+        frame.window.sample,
+        BlockNumber(1),
+        Some(frame.position(scale)),
+        &mut line,
+    )
+    .unwrap();
     line.trim_end().rsplit(' ').next().unwrap().to_owned()
 }
 

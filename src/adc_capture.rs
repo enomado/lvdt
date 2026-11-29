@@ -15,16 +15,28 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
+use lvdt::firmware::{
+    Firmware,
+    SMOOTHING_BLOCKS,
+};
 use lvdt::usb_cdc::stream::{
     ADC_RECORD_BYTES,
     WIRE_BYTES,
 };
+use lvdt::usb_cdc::{
+    BlockNumber,
+    write_position,
+};
 
 use crate::adc_replay::{
+    EVIDENCE,
+    RecordedBlock,
     RecordingGains,
     ReplayMode,
+    read_blocks,
     replay,
 };
+use crate::mechanical::Calibration;
 
 pub const USAGE: &str = "Использование: lvdt adc-capture <separate|midpoint|midpoint-synthetic> [калибровка] [--mechanical <файл-точек>] \
                          <--port <порт> --blocks <число>|--file <файл|->> <новая-запись.adc>\n\
@@ -76,9 +88,18 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
         .map_err(file_error)?;
     let (report, read_result) = record_stream(input, BufWriter::new(&mut file), limit).map_err(file_error)?;
     report.write(io::stderr().lock())?;
+    // A damaged recording skips the check; the replay below reports it.
+    file.rewind().map_err(file_error)?;
+    let check = mode.window_check().and_then(|(firmware, calibration)| {
+        let blocks = read_blocks(BufReader::new(&mut file), &RecordingGains::PerBlock).ok()?;
+        Some(LineCheck::run(&report.lines, &blocks, &firmware, calibration))
+    });
     file.rewind().map_err(file_error)?;
     replay(BufReader::new(file), &mut *out, mode, RecordingGains::PerBlock)?;
     out.flush()?;
+    if let Some(check) = &check {
+        check.write(io::stderr().lock())?;
+    }
     read_result.map_err(|error| format!("{}: {error}", Path::new(source).display()))?;
     if let Some(limit) = limit.filter(|limit| report.blocks < limit.get()) {
         return Err(format!(
@@ -88,7 +109,131 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
         )
         .into());
     }
+    if let Some(check) = check.filter(|check| check.mismatched > 0) {
+        return Err(format!(
+            "положение платы расходится с пересчётом хоста в {} из {} сопоставленных строк M",
+            check.mismatched,
+            check.matched + check.mismatched
+        )
+        .into());
+    }
     Ok(())
+}
+
+/// A measurement line `M` of the board, as far as the check needs it.
+struct BoardLine {
+    /// `block=` of the line; streams written before the field lack it.
+    block:    Option<BlockNumber>,
+    /// Position field; a board without a mechanical calibration has none.
+    position: Option<String>,
+}
+
+impl BoardLine {
+    fn parse(line: &[u8]) -> Self {
+        let text = std::str::from_utf8(line).unwrap_or("");
+        let block = text
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("block="))
+            .and_then(|number| number.parse().ok())
+            .map(BlockNumber);
+        let position = text
+            .split_whitespace()
+            .find(|field| field.starts_with("position_um=") || field.starts_with("position_unavailable="))
+            .map(str::to_owned);
+        Self { block, position }
+    }
+}
+
+/// Mismatching lines printed in full.
+const MISMATCH_EXAMPLES: usize = 5;
+
+/// Board positions against the host's conversion of the same windows.
+#[derive(Default)]
+struct LineCheck {
+    matched:          usize,
+    mismatched:       usize,
+    /// The window is not wholly in the recording, or the line has no
+    /// `block=`.
+    unmatched:        usize,
+    /// The board read in the other mode, which the host cannot replay.
+    other_axis:       usize,
+    without_position: usize,
+    examples:         Vec<String>,
+}
+
+impl LineCheck {
+    /// The window of a line with `block=N` is the records `N − 63 ..= N`,
+    /// see `usb_cdc::format_sample`. Its position under the host table is
+    /// formatted like the board's field and compared as text.
+    fn run(
+        lines: &[BoardLine],
+        blocks: &[RecordedBlock],
+        firmware: &Firmware,
+        calibration: &Calibration,
+    ) -> Self {
+        let mut check = Self::default();
+        for line in lines {
+            let Some(board) = &line.position else {
+                check.without_position += 1;
+                continue;
+            };
+            if board == "position_unavailable=OtherAxis" {
+                check.other_axis += 1;
+                continue;
+            }
+            let Some((block, window)) = line
+                .block
+                .and_then(|block| Some((block, board_window(blocks, block)?)))
+            else {
+                check.unmatched += 1;
+                continue;
+            };
+            let last = window.last().expect("a window holds SMOOTHING_BLOCKS records");
+            // The sequence number only labels the frame; the position does
+            // not depend on it.
+            let frame =
+                firmware.measure_blocks(window.iter().map(|b| &b.words), block.0, last.gains, EVIDENCE);
+            let mut host = String::new();
+            write_position(&mut host, calibration.position(&frame)).expect("String accepts any text");
+            if host == *board {
+                check.matched += 1;
+            } else {
+                check.mismatched += 1;
+                if check.examples.len() < MISMATCH_EXAMPLES {
+                    check.examples.push(format!(
+                        "mechanical_mismatch block={} board={board} host={host}",
+                        block.0
+                    ));
+                }
+            }
+        }
+        check
+    }
+
+    fn write(&self, mut diagnostics: impl Write) -> io::Result<()> {
+        writeln!(
+            diagnostics,
+            "mechanical_lines matched={} mismatched={} unmatched={} other_axis={} without_position={}",
+            self.matched, self.mismatched, self.unmatched, self.other_axis, self.without_position,
+        )?;
+        for example in &self.examples {
+            writeln!(diagnostics, "{example}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Records `block − SMOOTHING_BLOCKS + 1 ..= block` when all are in the
+/// recording and settled at one PGA pair, as the board's window was.
+fn board_window(blocks: &[RecordedBlock], block: BlockNumber) -> Option<&[RecordedBlock]> {
+    let end = blocks.binary_search_by_key(&block, |b| b.number).ok()?;
+    let span = SMOOTHING_BLOCKS as usize - 1;
+    let window = &blocks[end.checked_sub(span)?..=end];
+    // Numbers increase strictly, so the expected first number means that no
+    // record in between is missing.
+    let complete = Some(window[0].number.0) == block.0.checked_sub(span as u32);
+    let settled = window.iter().all(|b| !b.mixed && b.gains == window[0].gains);
+    (complete && settled).then_some(window)
 }
 
 #[derive(Default)]
@@ -97,6 +242,7 @@ struct Report {
     malformed: usize,
     truncated: bool,
     dropped:   Option<DropCounter>,
+    lines:     Vec<BoardLine>,
 }
 
 struct DropCounter {
@@ -122,7 +268,7 @@ impl Report {
                 status.delta += u64::from(count.wrapping_sub(status.last));
                 status.last = count;
             }
-            Some([b'M', ..]) => (),
+            Some([b'M', line @ ..]) => self.lines.push(BoardLine::parse(line)),
             _ => self.malformed += 1,
         }
         Ok(())
@@ -207,4 +353,53 @@ fn decode_cobs<'a>(mut enc: &[u8], decoded: &'a mut [u8]) -> Option<&'a [u8]> {
     }
     let unused = out.len();
     Some(&decoded[..decoded.len() - unused])
+}
+
+#[cfg(test)]
+mod tests {
+    use lvdt::firmware::{
+        Firmware,
+        ReadoutMode,
+        SMOOTHING_BLOCKS,
+    };
+    use lvdt::usb_cdc::BlockNumber;
+
+    use super::{
+        BoardLine,
+        LineCheck,
+    };
+    use crate::mechanical::Calibration;
+
+    #[test]
+    fn lines_without_block_or_window_stay_unmatched() {
+        // A stream from firmware before `block=`: five fields and the position.
+        let old = BoardLine::parse(b"66 12.000 1.0 13.000 2.0 position_um=+1.000000\r\n");
+        assert_eq!(old.block, None);
+        assert_eq!(old.position.as_deref(), Some("position_um=+1.000000"));
+        let bare = BoardLine::parse(b"66 12.000 1.0 13.000 2.0 block=70\r\n");
+        assert_eq!(
+            (bare.block, bare.position.as_deref()),
+            (Some(BlockNumber(70)), None)
+        );
+        let other = BoardLine::parse(b"66 12.000 1.0 13.000 2.0 block=70 position_unavailable=OtherAxis\r\n");
+        let missing =
+            BoardLine::parse(b"66 12.000 1.0 13.000 2.0 block=70 position_unavailable=NoReading\r\n");
+        let early = BoardLine::parse(b"6 12.000 1.0 13.000 2.0 block=6 position_unavailable=NoReading\r\n");
+
+        let calibration =
+            Calibration::parse("lvdt-mechanical-v1 separate-ratio\n-10 -0.5\n0 0\n10 0.5\n").unwrap();
+        let mut firmware = Firmware::new(SMOOTHING_BLOCKS, None);
+        firmware.select_mode(ReadoutMode::Separate);
+        let check = LineCheck::run(&[old, bare, other, missing, early], &[], &firmware, &calibration);
+        assert_eq!(
+            [
+                check.matched,
+                check.mismatched,
+                check.unmatched,
+                check.other_axis,
+                check.without_position
+            ],
+            [0, 0, 3, 1, 1]
+        );
+    }
 }

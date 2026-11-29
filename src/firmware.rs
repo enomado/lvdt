@@ -352,18 +352,13 @@ impl Firmware {
             return None;
         }
         let energy = self.accum.energy_fractions();
-        let window = MeasuredWindow {
-            sample: self.accum.drain_average(sample.sequence),
-            gain_a: gains.0,
-            gain_b: gains.1,
-        };
+        let average = self.accum.drain_average(sample.sequence);
         let evidence = self.evidence.take().expect("nonempty window has evidence");
-        let mut frame = self.measure_window(window, evidence);
-        frame.energy = energy;
+        let frame = self.window_frame(average, energy, gains, evidence);
         let changed = match (self.mode, pga.allows_automatic_gain()) {
-            (ReadoutMode::Separate, true) => agc::tick(&mut self.agc, &window.sample, pga),
+            (ReadoutMode::Separate, true) => agc::tick(&mut self.agc, &average, pga),
             (ReadoutMode::Midpoint, true) if self.midpoint.is_some() => {
-                agc::tick_independent(&mut self.agc, &window.sample, pga)
+                agc::tick_independent(&mut self.agc, &average, pga)
             }
             _ => (false, false),
         };
@@ -372,6 +367,50 @@ impl Firmware {
             self.gains = Some((pga.gain_a(), pga.gain_b()));
         }
         Some(frame)
+    }
+
+    fn window_frame(
+        &self,
+        average: DemodulatedSample,
+        energy: WindowEnergy,
+        gains: (PgaGain, PgaGain),
+        evidence: DiagnosticEvidence,
+    ) -> ReadoutFrame {
+        let window = MeasuredWindow {
+            sample: average,
+            gain_a: gains.0,
+            gain_b: gains.1,
+        };
+        let mut frame = self.measure_window(window, evidence);
+        frame.energy = energy;
+        frame
+    }
+
+    /// Frame of one complete window in the selected mode, as `push_dma`
+    /// publishes it once `blocks_per_window` blocks acquired at `gains`
+    /// follow the quarantine. `sequence` numbers the last block. The host
+    /// recomputes a window the board reported from the recorded blocks;
+    /// the window state, quarantine and AGC of this controller stay as
+    /// they are.
+    pub fn measure_blocks<'a>(
+        &self,
+        blocks: impl IntoIterator<Item = &'a AdcSampleBuffer>,
+        sequence: u32,
+        gains: (PgaGain, PgaGain),
+        evidence: DiagnosticEvidence,
+    ) -> ReadoutFrame {
+        let mut accum = Accumulator::new();
+        for block in blocks {
+            accum.push(&demodulate_block(block, sequence));
+        }
+        assert_eq!(
+            accum.count(),
+            self.blocks_per_window,
+            "window takes blocks_per_window blocks"
+        );
+        let energy = accum.energy_fractions();
+        let average = accum.drain_average(sequence);
+        self.window_frame(average, energy, gains, evidence)
     }
 }
 
