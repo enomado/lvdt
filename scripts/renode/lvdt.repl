@@ -51,11 +51,13 @@ if request.IsInit:
     BAD_COMMON, BAD_CAL, BAD_ENABLE, BAD_START, BAD_DMA = (1, 2, 4, 8, 16)
     STARTUP_FAULTS = 0x3fc  # Тестовый регистр за пределами ADC12_COMMON.
     TIM6_TRGO, ADC1_EVENT, ADC2_EVENT = 0x3f0, 0x3f4, 0x3f8
+    COMPLETE_PAIR = 0x3e8  # Запись завершает одну захваченную пару.
     PGA_INPUT_PEAKS = 0x3ec  # Две амплитуды при единичном усилении, A в младших 16 битах.
     ADC1_DR, ADC2_DR = 0x40, 0x140
     registers = {ADC1_CR: DEEPPWD, ADC2_CR: DEEPPWD}
     calibrated = set()
     faults = 0
+    pending_pair = None
 
     def regular_tim6_pair():
         # Common dual mode and CFGR: single right-aligned 12-bit conversion,
@@ -83,17 +85,6 @@ if request.IsInit:
             return 128 + data // 8 + phase_tag
         return 2560 + (4095 - data) // 8 + phase_tag
 
-    def convert_pair(event):
-        if not registers[ADC1_CR] & ADSTART or not regular_tim6_pair():
-            return
-        bus = self.GetMachine().SystemBus
-        drive = bus.ReadDoubleWord(0x5000082c)  # DAC1_DOR1.
-        for channel, dr, stamp in ((0, ADC1_DR, ADC1_EVENT), (1, ADC2_DR, ADC2_EVENT)):
-            registers[dr] = sample(bus, drive, event, channel)
-            registers[stamp] = event
-        registers[CDR] = registers[ADC1_DR] | (registers[ADC2_DR] << 16)
-        bus.WriteDoubleWord(0x40020104, 5)  # Запрос DMA ADC1 для общего CDR.
-
     def dma_armed():
         bus = self.GetMachine().SystemBus
         ccr = bus.ReadDoubleWord(0x4002001c)
@@ -106,7 +97,21 @@ if request.IsInit:
                 and ring % 4 == 0 and 0x20000000 <= ring <= 0x20020000 - 4 * count
                 and route & 0x7f == 5)
 elif request.IsWrite and request.Offset == TIM6_TRGO:
-    convert_pair(request.Value)
+    # DOR1 и оба CSR считываются при захвате. До готовности пары
+    # регистры результатов по-прежнему содержат предыдущую пару.
+    if pending_pair is None and registers[ADC1_CR] & ADSTART and regular_tim6_pair():
+        bus = self.GetMachine().SystemBus
+        event = request.Value
+        drive = bus.ReadDoubleWord(0x5000082c)  # DAC1_DOR1.
+        pending_pair = (event, sample(bus, drive, event, 0), sample(bus, drive, event, 1))
+elif request.IsWrite and request.Offset == COMPLETE_PAIR:
+    if pending_pair is not None:
+        event, a, b = pending_pair
+        pending_pair = None
+        registers[ADC1_DR], registers[ADC2_DR] = a, b
+        registers[ADC1_EVENT] = registers[ADC2_EVENT] = event
+        registers[CDR] = a | (b << 16)
+        self.GetMachine().SystemBus.WriteDoubleWord(0x40020104, 5)  # DMA ADC1 читает CDR.
 elif request.IsWrite:
     offset = request.Offset
     value = request.Value

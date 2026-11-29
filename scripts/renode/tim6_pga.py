@@ -35,8 +35,8 @@ def run_tim6_pga(layout):
     def set_peaks(peaks):
         write(PGA_INPUT_PEAKS, peaks[0] | (peaks[1] << 16))
 
-    def step(event, peaks, gains):
-        write(TIM6_STEP, 1)
+    def complete(event, peaks, gains):
+        write(ADC_COMPLETE_PAIR, 1)
         drive = REFERENCE[(event - 2) % BLOCK_LEN]
         a, b = (max(0, min(4095, 2048 + int(round(drive * peak * gain / 2047.0))))
                 for peak, gain in zip(peaks, gains))
@@ -54,6 +54,21 @@ def run_tim6_pga(layout):
                 "TIM6 #{}: неверный CNDTR2 или граница HT/TC".format(event))
         expected_ring[slot] = word
 
+    def step(event, peaks, gains):
+        write(TIM6_STEP, 1)
+        complete(event, peaks, gains)
+
+    def check_pending(event):
+        slot = (event - 1) % RING_WORDS
+        previous = expected_ring[(slot - 1) % RING_WORDS]
+        require(read(TIM6_STEP) == event
+                and read(ADC1_EVENT) == read(ADC2_EVENT) == event - 1
+                and read(ADC1_DR) == previous & 0xffff and read(ADC2_DR) == previous >> 16
+                and read(ADC_CDR) == previous and read(ring + 4 * slot) == expected_ring[slot]
+                and read(DMA1_CNDTR2) == RING_WORDS - slot
+                and not read(DMA1_ISR) & ADC_FLAGS and not read(DMA_IRQ_LINE),
+                "TIM6 #{}: изменились результаты ADC или DMA до готовности пары".format(event))
+
     def on_entry(_cpu, _address):
         trace.append(("IRQ12", read(TIM6_STEP), read(DMA1_ISR) & ADC_FLAGS))
 
@@ -67,8 +82,13 @@ def run_tim6_pga(layout):
                         "OPAMP{} записан вне IRQ смены PGA после W1C".format(channel + 1))
                 require(pga_gains(tuple(read(csr) for csr in OPAMP_CSR)) == gains,
                         "неверный порядок записей OPAMP1/2")
-                for event in range(start + 1, end + 1):
+                last_complete = end if channel == 0 else end - 1
+                for event in range(start + 1, last_complete + 1):
                     step(event, TRANSITION_PEAKS, gains)
+                if channel == 1:
+                    # Запись OPAMP2 вступит в силу, пока эта пара ещё преобразуется.
+                    write(TIM6_STEP, 1)
+                    check_pending(end)
             trace.append(("CSR", channel + 1, read(TIM6_STEP), value))
         except AssertionError as error:
             hook_failures.append(str(error))
@@ -134,6 +154,9 @@ def run_tim6_pga(layout):
         require(tuple(read(address) for address in OPAMP_CSR_WRITES) == expected_writes
                 and tuple(read(address) for address in OPAMP_CSR) == expected_csrs,
                 "блок #{}: неожиданные записи CSR".format(block))
+        if block == first:
+            check_pending(before_b)
+            complete(before_b, TRANSITION_PEAKS, MIXED_GAINS)
         publishes = block in (first, locked_frame, down_frame)
         if publishes:
             latest = block
@@ -145,7 +168,8 @@ def run_tim6_pga(layout):
                 block, block, gains[0], gains[1], ratio,
                 hex_dump(frame_addr, frame_size), hex_dump(half, 4 * BLOCK_LEN)))
 
-    print("LVDT TIM6 PGA PASS (TC #{}, A x4/B x2 at TIM6 #{}-{}, HT #{}, next TC #{}, "
+    print("LVDT TIM6 PGA PASS (TC #{}, A x4/B x2 at TIM6 #{}-{}, last pair completed after OPAMP2 write; "
+          "HT #{}, next TC #{}, "
           "hold at block #{}, down at block #{})".format(
               boundary, before_a + 1, before_b, mixed_block * BLOCK_LEN,
               (mixed_block + 1) * BLOCK_LEN, locked_frame, down_frame))
