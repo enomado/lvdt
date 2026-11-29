@@ -12,6 +12,7 @@ use crate::measurement::{
     SignalLimits,
     VoltsPerAdcCount,
 };
+use crate::mechanical_scale;
 
 pub(crate) const SEPARATE_VOLTS_PER_COUNT: VoltsPerAdcCount = VoltsPerAdcCount(3.3 / 4096.0);
 
@@ -37,5 +38,14 @@ pub fn separate_readout() -> Readout {
 /// See docs/BENCH_PROFILE.md for the required monitor route and calibration.
 /// No independent sensor continuity source is implemented on this board.
 pub fn midpoint_profile() -> Option<MidpointProfile> {
+    None
+}
+
+/// Mechanical scale of the board: position in µm from the electrical
+/// readout. Replace with the output of `lvdt mechanical-calibration --rust`
+/// for a bench table, see docs/MECHANICAL.md. The generated function names
+/// its types through the `mechanical_scale` import above. None until the
+/// travel of this sensor has been measured on the bench.
+pub fn mechanical_calibration() -> Option<mechanical_scale::MechanicalScale> {
     None
 }

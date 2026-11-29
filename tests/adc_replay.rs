@@ -6,10 +6,27 @@ use std::process::{
     Stdio,
 };
 
+use lvdt::agc::GainControl;
+use lvdt::firmware::{
+    Firmware,
+    ReadoutMode,
+    SMOOTHING_BLOCKS,
+};
 use lvdt::iq::pack_dual_adc;
 use lvdt::lut::{
     ADC_MID_SCALE,
     LUT_LEN,
+};
+use lvdt::measurement::{
+    DiagnosticEvidence,
+    ExcitationEvidence,
+    SensorIntegrity,
+};
+use lvdt::mechanical_scale::PositionUnavailable;
+use lvdt::pga::PgaGain;
+use lvdt::sampling::{
+    AdcSampleBuffer,
+    DmaEvent,
 };
 
 fn adc_word(k: usize, amplitude_a: f64, amplitude_b: f64) -> u32 {
@@ -566,6 +583,186 @@ fn mechanical_points_average_settled_plateaus_and_report_two_way_offset() {
     assert!(summary.contains(" coordinates=7 "), "{summary}");
     assert!((field(summary, "max_abs_up_minus_down_um=") - BACKLASH_UM).abs() < 0.05);
     eprintln!("{report}");
+}
+
+// `lvdt mechanical-calibration --rust` output for the tables of
+// `firmware_scale_inverts_live_frames_like_adc_replay`. The generated code
+// names its types through `mechanical_scale`, as in `readout_config`.
+mod generated_line {
+    use lvdt::mechanical_scale;
+    include!("data/mechanical_line.rs");
+}
+mod generated_quintic {
+    use lvdt::mechanical_scale;
+    include!("data/mechanical_quintic.rs");
+}
+
+/// GainControl of a recording at fixed gains: like `adc-replay` with
+/// `gain-a gain-b`, AGC requests are not applied.
+struct FixedGains(PgaGain, PgaGain);
+
+impl GainControl for FixedGains {
+    fn gain_a(&self) -> PgaGain {
+        self.0
+    }
+    fn gain_b(&self) -> PgaGain {
+        self.1
+    }
+    fn set_gain_a(&mut self, _: PgaGain) {
+    }
+    fn set_gain_b(&mut self, _: PgaGain) {
+    }
+}
+
+#[test]
+fn firmware_scale_inverts_live_frames_like_adc_replay() {
+    // A saturating characteristic e = 0.004 x − 4·10⁻⁷ x³ that a line
+    // cannot follow. Fit plateaus every 10 µm on ±40 µm, an interior check
+    // plateau and one 1.5 µm past the upper end. The core jitters by
+    // ±0.05 µm in 50-block steps, so endpoint windows scatter around the
+    // table mean and need the end tolerance.
+    let ratio = |x: f64| 0.004 * x - 4e-7 * x * x * x;
+    let jitter = |block: u32| 0.05 * (f64::from(block / 50 % 3) - 1.);
+    let coordinates = [-40., -30., -20., -10., 0., 10., 20., 30., 40., -13.5, 41.5];
+    let mut bytes = Vec::new();
+    let mut plan = String::new();
+    for (index, x) in coordinates.into_iter().enumerate() {
+        let first = 1 + 400 * index as u32;
+        let last = first + 399;
+        for block in first..=last {
+            let r = ratio(x + jitter(block));
+            record(&mut bytes, block..=block, 1500. * (1. - r), 1500. * (1. + r));
+        }
+        let role = if index < 9 { "fit" } else { "check" };
+        plan.push_str(&format!("{x} up {first} {last} {role}\n"));
+    }
+    let dir = std::env::temp_dir();
+    for (tag, header, code, generated) in [
+        (
+            "line",
+            "",
+            include_str!("data/mechanical_line.rs"),
+            generated_line::mechanical_calibration as fn() -> _,
+        ),
+        (
+            "quintic",
+            " degree=5",
+            include_str!("data/mechanical_quintic.rs"),
+            generated_quintic::mechanical_calibration,
+        ),
+    ] {
+        let (output, table) = mechanical_points_with(
+            &format!("scale-{tag}"),
+            &format!("lvdt-plateaus-v1{header}\n{plan}"),
+            &["--max-spread", "0.01"],
+            &bytes,
+        );
+        assert!(output.status.success(), "{output:?}");
+        let table = table.unwrap();
+        assert!(table.contains(" end_tolerance="), "{table}");
+        let path = dir.join(format!("lvdt-scale-{tag}-{}.txt", std::process::id()));
+        std::fs::write(&path, &table).unwrap();
+
+        // The committed code is what the generator prints for this table.
+        let rust = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+            .args(["mechanical-calibration", "--rust"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(rust.status.success(), "{rust:?}");
+        let rust = String::from_utf8(rust.stdout).unwrap();
+        assert!(
+            rust == code,
+            "tests/data/mechanical_{tag}.rs отстал от генератора, новый текст:\n{rust}"
+        );
+
+        // Positions printed by `adc-replay --mechanical`, by frame block.
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+            .args(["adc-replay", "separate", "--mechanical"])
+            .arg(&path)
+            .args(["2", "2", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let replay = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(replay.status.success());
+        let replay: Vec<(u32, String)> = String::from_utf8(replay.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| {
+                let position = line
+                    .split_whitespace()
+                    .find(|f| f.starts_with("position_um=") || f.starts_with("position_unavailable="))?;
+                Some((field(line, "block=") as u32, position.to_owned()))
+            })
+            .collect();
+
+        // The firmware path: the same blocks through `Firmware`, and the
+        // generated scale applied to each valid frame.
+        let scale = generated().unwrap();
+        let mut firmware = Firmware::new(SMOOTHING_BLOCKS, None);
+        let mut pga = FixedGains(PgaGain::X2, PgaGain::X2);
+        let evidence = DiagnosticEvidence {
+            excitation: ExcitationEvidence::Unverified,
+            sensor:     SensorIntegrity::Unverified,
+        };
+        let mut located = Vec::new();
+        for (index, chunk) in bytes.chunks_exact(4 + 4 * LUT_LEN).enumerate() {
+            let mut block: AdcSampleBuffer = [0; LUT_LEN];
+            for (sample, word) in block.iter_mut().zip(chunk[4..].chunks_exact(4)) {
+                *sample = u32::from_le_bytes(word.try_into().unwrap());
+            }
+            let event = firmware.push_dma(DmaEvent::Ready(&block), &mut pga, ReadoutMode::Separate, evidence);
+            if let DmaEvent::Ready(frame) = event {
+                let Ok(measurement) = frame.reading else {
+                    continue;
+                };
+                let position = match scale.locate(measurement.electrical) {
+                    Ok(x) => format!("position_um={:+.6}", x.0),
+                    Err(PositionUnavailable::OutsideCalibration) => {
+                        "position_unavailable=OutsideCalibration".to_owned()
+                    }
+                    Err(PositionUnavailable::OtherAxis) => unreachable!("Separate под Separate"),
+                };
+                located.push((index as u32 + 1, position));
+            }
+        }
+        assert_eq!(located, replay, "{tag}");
+
+        // Every settled endpoint window reads, the plateau past the end
+        // does not, and the interior check lands near its coordinate.
+        let settled = |plateau: u32| {
+            located
+                .iter()
+                .filter(move |(block, _)| (block - 64) / 400 == plateau && (block - 64) % 400 <= 400 - 64)
+        };
+        let ends: Vec<_> = settled(0).chain(settled(8)).collect();
+        assert!(ends.len() >= 2 * 5, "{tag}: {ends:?}");
+        assert!(
+            ends.iter().all(|(_, p)| p.starts_with("position_um=")),
+            "{tag}: {ends:?}"
+        );
+        assert!(
+            settled(10).all(|(_, p)| p == "position_unavailable=OutsideCalibration"),
+            "{tag}"
+        );
+        let check: Vec<f64> = settled(9)
+            .map(|(_, p)| p.strip_prefix("position_um=").unwrap().parse().unwrap())
+            .collect();
+        let worst = check.iter().map(|x| (x + 13.5).abs()).fold(0., f64::max);
+        eprintln!(
+            "{tag}: {} frames, check plateau at −13.5 µm off by {worst:.3} µm",
+            located.len()
+        );
+        match tag {
+            // The line misses the cubic term by about 1 µm here.
+            "line" => assert!(worst > 0.3, "{worst}"),
+            _ => assert!(worst < 0.1, "{worst}"),
+        }
+    }
 }
 
 /// Plateaus at −10, 0 and 10 µm. The core creeps by 1 µm across the

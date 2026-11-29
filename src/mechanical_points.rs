@@ -15,6 +15,11 @@ use std::io::Write;
 use std::path::Path;
 
 use lvdt::firmware::SMOOTHING_BLOCKS;
+use lvdt::mechanical_scale::{
+    Axis,
+    ElectricalValue,
+    Micrometers,
+};
 
 use crate::adc_replay::{
     BlockNumber,
@@ -24,12 +29,7 @@ use crate::adc_replay::{
     parse_recording,
     replay_events,
 };
-use crate::mechanical::{
-    Axis,
-    Calibration,
-    ElectricalValue,
-    Micrometers,
-};
+use crate::mechanical::Calibration;
 
 pub const USAGE: &str = "Использование: lvdt mechanical-points <separate|midpoint|midpoint-synthetic> [калибровка] \
                          --plateaus <файл-площадок> --max-spread <отсчёт> [--max-check-error <мкм>] \

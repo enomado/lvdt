@@ -40,6 +40,7 @@ use lvdt::measurement::{
     SignalLimits,
     VoltsPerAdcCount,
 };
+use lvdt::mechanical_scale::Axis;
 use lvdt::pga::PgaGain;
 use lvdt::readout_config;
 use lvdt::sampling::{
@@ -50,10 +51,7 @@ use lvdt::sampling::{
 use lvdt::usb_cdc::MIXED_GAIN_FLAG;
 
 use crate::bench_profile;
-use crate::mechanical::{
-    Axis,
-    Calibration,
-};
+use crate::mechanical::Calibration;
 
 pub const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> [калибровка] [--mechanical <файл-точек>] <gain-a gain-b|--block-gains> <файл|->\n\
                      Для midpoint: --profile <файл-измерений>. Формат в docs/BENCH_PROFILE.md.\n\

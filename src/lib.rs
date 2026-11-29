@@ -13,6 +13,7 @@ pub mod firmware;
 pub mod iq;
 pub mod lut;
 pub mod measurement;
+pub mod mechanical_scale;
 pub mod pga;
 pub mod readout_config;
 pub mod sampling;

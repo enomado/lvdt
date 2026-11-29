@@ -1,4 +1,8 @@
 //! Polynomial mechanical calibration at the host readout boundary.
+//!
+//! The host fits e(x) to a bench table and proves it monotone around the
+//! travel; inverting a readout is `lvdt::mechanical_scale`, shared with the
+//! firmware.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -6,45 +10,27 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use lvdt::firmware::ReadoutMode;
-use lvdt::measurement::{
-    ElectricalReading,
-    MidpointNormalization,
-    MidpointResponse,
+use lvdt::measurement::ElectricalReading;
+use lvdt::mechanical_scale::{
+    Axis,
+    EXTRAPOLATION_LIMIT,
+    ElectricalPerMicrometer,
+    ElectricalValue,
+    MAX_DEGREE,
+    MechanicalScale,
+    Micrometers,
+    Normalized,
+    Polynomial,
+    ScaleError,
+    horner,
 };
 
-pub const USAGE: &str =
-    "Использование: lvdt mechanical-calibration <файл-точек>. Формат в docs/MECHANICAL.md.";
-
-/// Highest supported degree of e(x). A saturating core bends the
-/// characteristic mostly near the travel ends; on the coupled model a cubic
-/// leaves 0.38 µm at held-out positions within ±70 µm and a quintic 0.16 µm.
-/// Higher degrees with few points mostly follow noise.
-const MAX_DEGREE: usize = 5;
-
-/// Inversion may extrapolate the fitted curve at most one calibrated span
-/// beyond each end, in the normalized coordinate where the ends are ±1. It
-/// only has to reach measured endpoint readouts that lie off the curve by
-/// their fit residual.
-const EXTRAPOLATION_LIMIT: f64 = 3.;
-
-#[derive(Clone, Copy, PartialEq)]
-pub struct Micrometers(pub f64);
-
-/// Readout of the calibration axis: a ratio or volts, see `Axis`.
-#[derive(Clone, Copy)]
-pub struct ElectricalValue(pub f64);
-
-#[derive(Clone, Copy)]
-pub struct ElectricalPerMicrometer(pub f64);
+pub const USAGE: &str = "Использование: lvdt mechanical-calibration [--rust] <файл-точек>. С --rust печатает \
+                         функцию readout_config::mechanical_calibration для прошивки. Формат в docs/MECHANICAL.md.";
 
 /// Polynomial degree of e(x), 1..=MAX_DEGREE.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Degree(usize);
-
-/// Travel coordinate mapped to −1..+1 over the calibrated span.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-struct Normalized(f64);
 
 #[derive(Clone, Copy)]
 struct Point {
@@ -52,158 +38,76 @@ struct Point {
     response: ElectricalValue,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Axis {
-    SeparateRatio,
-    MidpointRatio,
-    MidpointPeakVolts,
-}
-
-impl Axis {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::SeparateRatio => "separate-ratio",
-            Self::MidpointRatio => "midpoint-ratio",
-            Self::MidpointPeakVolts => "midpoint-peak-v",
+/// Least squares with the coordinate as the independent variable.
+/// Precondition: points are sorted with distinct coordinates and there are
+/// more points than coefficients.
+fn fit_polynomial(points: &[Point], degree: Degree) -> Option<Polynomial> {
+    let first = points.first().unwrap().position.0;
+    let last = points.last().unwrap().position.0;
+    let mut curve = Polynomial {
+        centre:       Micrometers((first + last) / 2.),
+        half_span:    Micrometers((last - first) / 2.),
+        coefficients: [0.; MAX_DEGREE + 1],
+    };
+    let size = degree.0 + 1;
+    // Augmented normal equations [VᵀV | Vᵀe] for the basis 1, u, …, u^degree.
+    let mut rows = [[0.; MAX_DEGREE + 2]; MAX_DEGREE + 1];
+    for point in points {
+        let u = curve.normalize(point.position).0;
+        for (i, row) in rows.iter_mut().take(size).enumerate() {
+            for (j, cell) in row.iter_mut().take(size).enumerate() {
+                *cell += u.powi((i + j) as i32);
+            }
+            row[size] += u.powi(i as i32) * point.response.0;
         }
     }
-
-    pub fn for_readout(mode: ReadoutMode, normalization: Option<MidpointNormalization>) -> Option<Self> {
-        match (mode, normalization) {
-            (ReadoutMode::Separate, _) => Some(Self::SeparateRatio),
-            (ReadoutMode::Midpoint, Some(MidpointNormalization::ReferencePeakRatio)) => {
-                Some(Self::MidpointRatio)
-            }
-            (ReadoutMode::Midpoint, Some(MidpointNormalization::InputPeakVolts)) => {
-                Some(Self::MidpointPeakVolts)
-            }
-            (ReadoutMode::Midpoint, None) => None,
-        }
-    }
-
-    pub fn response(reading: ElectricalReading) -> (Self, ElectricalValue) {
-        let (axis, value) = match reading {
-            ElectricalReading::Separate(value) => (Self::SeparateRatio, value.difference_over_sum.0),
-            ElectricalReading::Midpoint(value) => {
-                match value.response {
-                    MidpointResponse::ReferencePeakRatio(iq) => (Self::MidpointRatio, iq.in_phase.0),
-                    MidpointResponse::InputPeakVolts(iq) => (Self::MidpointPeakVolts, iq.in_phase.0),
-                }
-            }
-        };
-        (axis, ElectricalValue(f64::from(value)))
-    }
-}
-
-/// e(x) = Σ c_k u^k with u = (x − centre) / half_span. On the calibration
-/// coordinates |u| ≤ 1, which keeps the normal equations well conditioned.
-/// Coefficients above the fitted degree are zero.
-#[derive(Clone, Copy)]
-struct Polynomial {
-    centre:       Micrometers,
-    half_span:    Micrometers,
-    coefficients: [f64; MAX_DEGREE + 1],
-}
-
-impl Polynomial {
-    /// Least squares with the coordinate as the independent variable.
-    /// Precondition: points are sorted with distinct coordinates and there
-    /// are more points than coefficients.
-    fn fit(points: &[Point], degree: Degree) -> Option<Self> {
-        let first = points.first().unwrap().position.0;
-        let last = points.last().unwrap().position.0;
-        let mut curve = Self {
-            centre:       Micrometers((first + last) / 2.),
-            half_span:    Micrometers((last - first) / 2.),
-            coefficients: [0.; MAX_DEGREE + 1],
-        };
-        let size = degree.0 + 1;
-        // Augmented normal equations [VᵀV | Vᵀe] for the basis 1, u, …, u^degree.
-        let mut rows = [[0.; MAX_DEGREE + 2]; MAX_DEGREE + 1];
-        for point in points {
-            let u = curve.normalize(point.position).0;
-            for (i, row) in rows.iter_mut().take(size).enumerate() {
-                for (j, cell) in row.iter_mut().take(size).enumerate() {
-                    *cell += u.powi((i + j) as i32);
-                }
-                row[size] += u.powi(i as i32) * point.response.0;
-            }
-        }
-        // Gaussian elimination with partial pivoting.
-        for column in 0..size {
-            let pivot = (column..size)
-                .max_by(|&a, &b| rows[a][column].abs().total_cmp(&rows[b][column].abs()))
-                .unwrap();
-            rows.swap(column, pivot);
-            if rows[column][column] == 0. {
-                return None;
-            }
-            for row in column + 1..size {
-                let factor = rows[row][column] / rows[column][column];
-                for k in column..=size {
-                    rows[row][k] -= factor * rows[column][k];
-                }
-            }
-        }
-        for row in (0..size).rev() {
-            let known = (row + 1..size)
-                .map(|k| rows[row][k] * curve.coefficients[k])
-                .sum::<f64>();
-            curve.coefficients[row] = (rows[row][size] - known) / rows[row][row];
-        }
-        curve.coefficients.iter().all(|c| c.is_finite()).then_some(curve)
-    }
-
-    fn normalize(&self, x: Micrometers) -> Normalized {
-        Normalized((x.0 - self.centre.0) / self.half_span.0)
-    }
-
-    fn coordinate(&self, u: Normalized) -> Micrometers {
-        Micrometers(self.centre.0 + self.half_span.0 * u.0)
-    }
-
-    fn value(&self, u: Normalized) -> ElectricalValue {
-        ElectricalValue(horner(&self.coefficients, u.0))
-    }
-
-    /// de/du as coefficients of 1, u, …, u^(MAX_DEGREE−1).
-    fn derivative(&self) -> [f64; MAX_DEGREE] {
-        std::array::from_fn(|k| (k + 1) as f64 * self.coefficients[k + 1])
-    }
-
-    fn slope(&self, x: Micrometers) -> ElectricalPerMicrometer {
-        let u = self.normalize(x).0;
-        ElectricalPerMicrometer(horner(&self.derivative(), u) / self.half_span.0)
-    }
-
-    /// Largest interval around the calibrated span u ∈ [−1, 1], capped at
-    /// ±EXTRAPOLATION_LIMIT, on which e(u) is strictly monotone. Returns the
-    /// interval and +1 or −1 for the direction, or None if the slope changes
-    /// sign inside the calibrated span or the curve is flat across it.
-    fn monotone_interval(&self) -> Option<([Normalized; 2], f64)> {
-        let turns = sign_changes(&self.derivative(), -EXTRAPOLATION_LIMIT, EXTRAPOLATION_LIMIT);
-        if turns.iter().any(|r| r.abs() <= 1.) {
+    // Gaussian elimination with partial pivoting.
+    for column in 0..size {
+        let pivot = (column..size)
+            .max_by(|&a, &b| rows[a][column].abs().total_cmp(&rows[b][column].abs()))
+            .unwrap();
+        rows.swap(column, pivot);
+        if rows[column][column] == 0. {
             return None;
         }
-        let low = turns
-            .iter()
-            .copied()
-            .filter(|&r| r < -1.)
-            .fold(-EXTRAPOLATION_LIMIT, f64::max);
-        let high = turns
-            .iter()
-            .copied()
-            .filter(|&r| r > 1.)
-            .fold(EXTRAPOLATION_LIMIT, f64::min);
-        // The slope keeps one sign on [−1, 1], so the ends give the direction.
-        let rise = self.value(Normalized(1.)).0 - self.value(Normalized(-1.)).0;
-        (rise != 0.).then_some(([Normalized(low), Normalized(high)], rise.signum()))
+        for row in column + 1..size {
+            let factor = rows[row][column] / rows[column][column];
+            for k in column..=size {
+                rows[row][k] -= factor * rows[column][k];
+            }
+        }
     }
+    for row in (0..size).rev() {
+        let known = (row + 1..size)
+            .map(|k| rows[row][k] * curve.coefficients[k])
+            .sum::<f64>();
+        curve.coefficients[row] = (rows[row][size] - known) / rows[row][row];
+    }
+    curve.coefficients.iter().all(|c| c.is_finite()).then_some(curve)
 }
 
-/// Σ c_k u^k.
-fn horner(coefficients: &[f64], u: f64) -> f64 {
-    coefficients.iter().rev().fold(0., |sum, c| sum * u + c)
+/// Largest interval around the calibrated span u ∈ [−1, 1], capped at
+/// ±EXTRAPOLATION_LIMIT, on which e(u) is strictly monotone. Returns the
+/// interval and +1 or −1 for the direction, or None if the slope changes
+/// sign inside the calibrated span or the curve is flat across it.
+fn monotone_interval(curve: &Polynomial) -> Option<([Normalized; 2], f64)> {
+    let turns = sign_changes(&curve.derivative(), -EXTRAPOLATION_LIMIT, EXTRAPOLATION_LIMIT);
+    if turns.iter().any(|r| r.abs() <= 1.) {
+        return None;
+    }
+    let low = turns
+        .iter()
+        .copied()
+        .filter(|&r| r < -1.)
+        .fold(-EXTRAPOLATION_LIMIT, f64::max);
+    let high = turns
+        .iter()
+        .copied()
+        .filter(|&r| r > 1.)
+        .fold(EXTRAPOLATION_LIMIT, f64::min);
+    // The slope keeps one sign on [−1, 1], so the ends give the direction.
+    let rise = curve.value(Normalized(1.)).0 - curve.value(Normalized(-1.)).0;
+    (rise != 0.).then_some(([Normalized(low), Normalized(high)], rise.signum()))
 }
 
 /// Ascending points of (low, high) where Σ c_k u^k changes sign. Between
@@ -247,26 +151,14 @@ fn sign_changes(coefficients: &[f64], low: f64, high: f64) -> Vec<f64> {
 }
 
 pub struct Calibration {
-    axis:          Axis,
-    degree:        Degree,
-    curve:         Polynomial,
-    /// Monotone interval of `curve` used for inversion, and its direction.
-    domain:        [Normalized; 2],
-    direction:     f64,
-    /// Electrical range accepted for a position: the measured endpoint
-    /// readouts. `image` is the curve's range over `domain`; it contains
-    /// [low, high] by the check in `fit`.
-    low:           ElectricalValue,
-    high:          ElectricalValue,
-    image:         [ElectricalValue; 2],
-    /// Accepted excess beyond [low, high]: the scatter of live windows
-    /// around an endpoint mean. `image` contains the widened range.
-    end_tolerance: ElectricalValue,
-    max_error:     Micrometers,
+    degree:       Degree,
+    /// Inversion shared with the firmware.
+    scale:        MechanicalScale,
+    max_error:    Micrometers,
     /// Maximum inversion error of the best straight line through the same
     /// points: the nonlinearity that a higher degree removes.
-    linear_error:  Micrometers,
-    count:         usize,
+    linear_error: Micrometers,
+    count:        usize,
 }
 
 impl Calibration {
@@ -340,17 +232,21 @@ impl Calibration {
             });
         }
         let mut calibration = Self::fit(axis, degree, &mut points)?;
-        // Readouts up to the tolerance beyond an endpoint still invert on
-        // the monotone domain, so they extrapolate a little past the travel.
-        if !(calibration.image[0].0 <= calibration.low.0 - end_tolerance.0
-            && calibration.high.0 + end_tolerance.0 <= calibration.image[1].0)
-        {
-            return Err(format!(
-                "end_tolerance={} выходит за участок монотонности полинома",
-                end_tolerance.0
-            ));
-        }
-        calibration.end_tolerance = end_tolerance;
+        let scale = &calibration.scale;
+        let [low, high] = scale.endpoints();
+        calibration.scale =
+            MechanicalScale::new(axis, *scale.curve(), scale.domain(), low, high, end_tolerance).map_err(
+                |error| {
+                    assert!(
+                        error == ScaleError::ToleranceBeyondCurve,
+                        "остальное проверено без допуска"
+                    );
+                    format!(
+                        "end_tolerance={} выходит за участок монотонности полинома",
+                        end_tolerance.0
+                    )
+                },
+            )?;
         Ok(calibration)
     }
 
@@ -380,42 +276,45 @@ impl Calibration {
             }
         }
 
-        let curve = Polynomial::fit(points, degree).ok_or("ноль или наклон вне численного диапазона")?;
-        let (domain, direction) = curve
-            .monotone_interval()
+        let numeric = "ноль или наклон вне численного диапазона";
+        let curve = fit_polynomial(points, degree).ok_or(numeric)?;
+        let (domain, _) = monotone_interval(&curve)
             .filter(|&(_, direction)| (direction > 0.) == increasing)
             .ok_or(format!(
                 "полином степени {} немонотонен внутри хода: уменьшите степень или добавьте точки",
                 degree.0
             ))?;
-        let ends = domain.map(|u| curve.value(u).0);
-        let image = [
-            ElectricalValue(ends[0].min(ends[1])),
-            ElectricalValue(ends[0].max(ends[1])),
-        ];
-        let (low, high) = (ElectricalValue(first.min(last)), ElectricalValue(first.max(last)));
-        if !(image[0].0 <= low.0 && high.0 <= image[1].0) {
-            return Err(format!(
-                "полином степени {} не доходит до концевых отсчётов на участке монотонности",
-                degree.0
-            ));
-        }
-        let mut calibration = Self {
+        let scale = MechanicalScale::new(
             axis,
-            degree,
             curve,
             domain,
-            direction,
-            low,
-            high,
-            image,
-            end_tolerance: ElectricalValue(0.),
+            ElectricalValue(first.min(last)),
+            ElectricalValue(first.max(last)),
+            ElectricalValue(0.),
+        )
+        .map_err(|error| {
+            match error {
+                ScaleError::EndpointsBeyondCurve => {
+                    format!(
+                        "полином степени {} не доходит до концевых отсчётов на участке монотонности",
+                        degree.0
+                    )
+                }
+                ScaleError::NotFinite | ScaleError::Flat => numeric.into(),
+                ScaleError::Domain | ScaleError::ToleranceBeyondCurve => {
+                    unreachable!("участок монотонности покрывает ход, допуск нулевой")
+                }
+            }
+        })?;
+        let mut calibration = Self {
+            degree,
+            scale,
             max_error: Micrometers(0.),
             linear_error: Micrometers(0.),
             count: points.len(),
         };
         for point in points.iter() {
-            let error = (calibration.position(point.response).0 - point.position.0).abs();
+            let error = (calibration.scale.invert(point.response).0 - point.position.0).abs();
             if !error.is_finite() {
                 return Err("остаток вне численного диапазона".into());
             }
@@ -430,97 +329,120 @@ impl Calibration {
     }
 
     pub fn check_axis(&self, axis: Axis) -> Result<(), String> {
-        if self.axis == axis {
+        if self.scale.axis() == axis {
             Ok(())
         } else {
             Err(format!(
                 "механическая калибровка для {}, ожидается {}",
-                self.axis.name(),
+                self.scale.axis().name(),
                 axis.name()
             ))
         }
     }
 
-    /// Unique root of e(x) = response on the monotone domain, by bisection.
-    /// A response outside `image` returns the nearest domain end; callers
-    /// accept only responses inside it.
-    fn position(&self, response: ElectricalValue) -> Micrometers {
-        let [mut below, mut above] = self.domain.map(|u| u.0);
-        // Each step halves the bracket; it stops when the midpoint rounds to an end.
-        loop {
-            let middle = (below + above) / 2.;
-            if middle <= below || middle >= above {
-                break;
-            }
-            if self.direction * (self.curve.value(Normalized(middle)).0 - response.0) < 0. {
-                below = middle;
-            } else {
-                above = middle;
-            }
-        }
-        self.curve.coordinate(Normalized((below + above) / 2.))
-    }
-
     pub fn write_position(&self, mut out: impl Write, reading: ElectricalReading) -> std::io::Result<()> {
         let (axis, response) = Axis::response(reading);
         assert!(
-            axis == self.axis,
+            axis == self.scale.axis(),
             "тип электрического отсчёта проверен при загрузке калибровки"
         );
-        if !self.contains(response) {
-            return write!(out, " position_unavailable=OutsideCalibration");
+        match self.scale.position(response) {
+            Some(position) => write!(out, " position_um={:+.6}", position.0),
+            None => write!(out, " position_unavailable=OutsideCalibration"),
         }
-        write!(out, " position_um={:+.6}", self.position(response).0)
     }
 
     /// Position of an electrical readout of this axis, or None outside the
     /// calibrated range, with the same acceptance as `write_position`.
     pub fn reading(&self, response: ElectricalValue) -> Option<Micrometers> {
-        self.contains(response).then(|| self.position(response))
+        self.scale.position(response)
     }
 
     /// de/dx of the fitted curve.
     pub fn slope(&self, x: Micrometers) -> ElectricalPerMicrometer {
-        self.curve.slope(x)
+        self.scale.curve().slope(x)
     }
 
     /// One-line summary printed by `mechanical-calibration`.
     pub fn write_summary(&self, mut out: impl Write) -> std::io::Result<()> {
         let zero = Micrometers(0.);
+        let curve = self.scale.curve();
         write!(
             out,
             "calibration axis={} degree={} points={} electrical_zero={:+.9e} slope_per_um={:+.9e} max_fit_error_um={:.9e}",
-            self.axis.name(),
+            self.scale.axis().name(),
             self.degree.0,
             self.count,
-            self.curve.value(self.curve.normalize(zero)).0,
-            self.curve.slope(zero).0,
+            curve.value(curve.normalize(zero)).0,
+            curve.slope(zero).0,
             self.max_error.0
         )?;
         if self.degree != Degree(1) {
             write!(out, " linear_max_fit_error_um={:.9e}", self.linear_error.0)?;
         }
-        if self.end_tolerance.0 > 0. {
-            write!(out, " end_tolerance={:.9e}", self.end_tolerance.0)?;
+        let tolerance = self.scale.end_tolerance().0;
+        if tolerance > 0. {
+            write!(out, " end_tolerance={tolerance:.9e}")?;
         }
         writeln!(out)
     }
 
-    fn contains(&self, response: ElectricalValue) -> bool {
-        if !(self.image[0].0 <= response.0 && response.0 <= self.image[1].0) {
-            return false;
+    /// `readout_config::mechanical_calibration` for the firmware. `{:?}`
+    /// prints the shortest decimal that parses back to the same f64, so the
+    /// board rebuilds this exact scale and inverts like `write_position`.
+    pub fn write_rust(&self, mut out: impl Write) -> std::io::Result<()> {
+        let scale = &self.scale;
+        let curve = scale.curve();
+        let [low, high] = scale.endpoints();
+        let [first, last] = scale.domain();
+        writeln!(
+            out,
+            "// Сгенерировано командой lvdt mechanical-calibration --rust: {}, степень {}, точек {}.",
+            scale.axis().name(),
+            self.degree.0,
+            self.count
+        )?;
+        writeln!(
+            out,
+            "pub fn mechanical_calibration() -> Option<mechanical_scale::MechanicalScale> {{"
+        )?;
+        writeln!(out, "    use mechanical_scale::{{")?;
+        for name in [
+            "Axis",
+            "ElectricalValue",
+            "MechanicalScale",
+            "Micrometers",
+            "Normalized",
+            "Polynomial",
+        ] {
+            writeln!(out, "        {name},")?;
         }
-        let tolerance = self.end_tolerance.0;
-        let edge = if response.0 < self.low.0 - tolerance {
-            self.low
-        } else if response.0 > self.high.0 + tolerance {
-            self.high
-        } else {
-            return true;
-        };
-        // A copied replay value has six decimals. Accept the measured endpoint
-        // when its printed value matches the table, including its rounding.
-        format!("{:.6}", response.0).parse::<f64>().unwrap() == edge.0
+        writeln!(out, "    }};")?;
+        writeln!(out)?;
+        writeln!(out, "    let curve = Polynomial {{")?;
+        writeln!(out, "        centre:       Micrometers({:?}),", curve.centre.0)?;
+        writeln!(out, "        half_span:    Micrometers({:?}),", curve.half_span.0)?;
+        writeln!(out, "        coefficients: [")?;
+        for coefficient in curve.coefficients {
+            writeln!(out, "            {coefficient:?},")?;
+        }
+        writeln!(out, "        ],")?;
+        writeln!(out, "    }};")?;
+        writeln!(
+            out,
+            "    let domain = [Normalized({:?}), Normalized({:?})];",
+            first.0, last.0
+        )?;
+        writeln!(out, "    let scale = MechanicalScale::new(")?;
+        writeln!(out, "        Axis::{:?},", scale.axis())?;
+        writeln!(out, "        curve,")?;
+        writeln!(out, "        domain,")?;
+        for value in [low.0, high.0, scale.end_tolerance().0] {
+            writeln!(out, "        ElectricalValue({value:?}),")?;
+        }
+        writeln!(out, "    );")?;
+        writeln!(out, "    Some(scale.unwrap())")?;
+        writeln!(out, "}}")
     }
 }
 
@@ -529,24 +451,23 @@ fn parse_finite(text: &str) -> Option<f64> {
 }
 
 pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>> {
-    if args == ["--help"] {
-        writeln!(out, "{USAGE}")?;
-        return Ok(());
+    match args {
+        [help] if help == "--help" => writeln!(out, "{USAGE}")?,
+        [rust, path] if rust == "--rust" => Calibration::load(Path::new(path))?.write_rust(out)?,
+        [path] => Calibration::load(Path::new(path))?.write_summary(out)?,
+        _ => return Err(USAGE.into()),
     }
-    let [path] = args else {
-        return Err(USAGE.into());
-    };
-    Calibration::load(Path::new(path))?.write_summary(out)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Calibration,
+    use lvdt::mechanical_scale::{
         ElectricalValue,
         Micrometers,
     };
+
+    use super::Calibration;
 
     #[test]
     fn fits_all_points_with_a_signed_slope_and_a_nonzero_intercept() {
@@ -555,11 +476,12 @@ mod tests {
         let data = "lvdt-mechanical-v1 midpoint-peak-v\n3 -2\n-2 8\n0 5 # independent coordinate\n";
         let fit = Calibration::parse(data).unwrap();
         let zero = Micrometers(0.);
-        assert!((fit.curve.slope(zero).0 - (-77. / 38.)).abs() < 1e-12);
-        assert!((fit.curve.value(fit.curve.normalize(zero)).0 - 165. / 38.).abs() < 1e-12);
+        let curve = fit.scale.curve();
+        assert!((curve.slope(zero).0 - (-77. / 38.)).abs() < 1e-12);
+        assert!((curve.value(curve.normalize(zero)).0 - 165. / 38.).abs() < 1e-12);
         // Inversion of the line itself.
         let e = 165. / 38. - 77. / 38. * 1.25;
-        assert!((fit.position(ElectricalValue(e)).0 - 1.25).abs() < 1e-12);
+        assert!((fit.scale.invert(ElectricalValue(e)).0 - 1.25).abs() < 1e-12);
     }
 
     #[test]
@@ -574,7 +496,7 @@ mod tests {
         assert!(fit.max_error.0 < 1e-9, "{}", fit.max_error.0);
         assert!(fit.linear_error.0 > 0.3, "{}", fit.linear_error.0);
         for x in [-7.3, -1., 0.5, 4.4] {
-            assert!((fit.position(ElectricalValue(cubic(x))).0 - x).abs() < 1e-9);
+            assert!((fit.scale.invert(ElectricalValue(cubic(x))).0 - x).abs() < 1e-9);
         }
         let line = Calibration::parse(&data.replace(" degree=3", "")).unwrap();
         assert_eq!(line.max_error.0, fit.linear_error.0);
@@ -588,7 +510,7 @@ mod tests {
         let fit = Calibration::parse(&data).unwrap();
         assert!(fit.max_error.0 < 1e-9, "{}", fit.max_error.0);
         for x in [-7.3, -1.5, 0.5, 6.9] {
-            assert!((fit.position(ElectricalValue(quintic(x))).0 - x).abs() < 1e-9);
+            assert!((fit.scale.invert(ElectricalValue(quintic(x))).0 - x).abs() < 1e-9);
         }
         let cubic_fit = Calibration::parse(&data.replace("degree=5", "degree=3")).unwrap();
         assert!(cubic_fit.max_error.0 > 1e-3, "{}", cubic_fit.max_error.0);
@@ -665,13 +587,19 @@ mod tests {
     #[test]
     fn range_accepts_printed_endpoints_and_preserves_precise_limits() {
         let fit = Calibration::parse("lvdt-mechanical-v1 separate-ratio\n-1 -0.1\n0 0\n1 0.1").unwrap();
-        assert!(fit.contains(ElectricalValue(-0.1000004)));
-        assert!(fit.contains(ElectricalValue(0.1000004)));
-        assert!(!fit.contains(ElectricalValue(0.1000006)));
+        assert!(fit.reading(ElectricalValue(-0.1000004)).is_some());
+        assert!(fit.reading(ElectricalValue(0.1000004)).is_some());
+        assert!(fit.reading(ElectricalValue(0.1000006)).is_none());
 
         let small =
             Calibration::parse("lvdt-mechanical-v1 midpoint-peak-v\n-1 -1e-10\n0 0\n1 1e-10").unwrap();
-        assert!(!small.contains(ElectricalValue(1e-9)));
+        assert!(small.reading(ElectricalValue(1e-9)).is_none());
+        // Inside the curve's range but past an endpoint that has more than
+        // six decimals: no printed value equals it.
+        let fine =
+            Calibration::parse("lvdt-mechanical-v1 separate-ratio\n-1 -0.1000001\n0 0\n1 0.1000001").unwrap();
+        assert!(fine.reading(ElectricalValue(0.1000002)).is_none());
+        assert!(fine.reading(ElectricalValue(0.1000001)).is_some());
     }
 
     #[test]
