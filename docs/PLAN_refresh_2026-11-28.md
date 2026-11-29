@@ -1606,9 +1606,25 @@ Codex Sol high. Исходный коммит `edb32bc`. Предыдущая с
   - Проверки на x86_64: `bench_midpoint` (2, 37 с вместе),
     rustfmt изменённого теста.
 
-- [ ] **Сводка подходов называет нечитаемые координаты.** Направление 4. В репетиции с люфтом `mechanical-points` выдал `approach position_um=70 up_minus_down=OutsideCalibration` и затем `approach_summary coordinates=14 max_abs_up_minus_down_um=2.028864`. Максимум взят по 13 читаемым координатам, о пропуске сводка молчит. Сводка повторяемости в том же случае пишет `max_range=OutsideCalibration` (`src/mechanical_points.rs`, `write_report`, блоки `repeatability_summary` и `approach_summary`). Нужно одно правило для обеих сводок: максимум по читаемым и отдельное поле числа нечитаемых, например `unreadable=1`, либо явный отказ. Правило описать в [MECHANICAL.md](MECHANICAL.md). Проверка: модульные тесты `mechanical_points` на плане с нечитаемой парой и с нечитаемым повтором. Строки `approach_summary` в `bench_two_approaches_read_the_backlash_of_the_core` проверяют новое поле.
+- [x] **Сводка подходов называет нечитаемые координаты.** Направление 4. В репетиции с люфтом `mechanical-points` выдал `approach position_um=70 up_minus_down=OutsideCalibration` и затем `approach_summary coordinates=14 max_abs_up_minus_down_um=2.028864`. Максимум взят по 13 читаемым координатам, о пропуске сводка молчит. Сводка повторяемости в том же случае пишет `max_range=OutsideCalibration` (`src/mechanical_points.rs`, `write_report`, блоки `repeatability_summary` и `approach_summary`). Нужно одно правило для обеих сводок: максимум по читаемым и отдельное поле числа нечитаемых, например `unreadable=1`, либо явный отказ. Правило описать в [MECHANICAL.md](MECHANICAL.md). Проверка: модульные тесты `mechanical_points` на плане с нечитаемой парой и с нечитаемым повтором. Строки `approach_summary` в `bench_two_approaches_read_the_backlash_of_the_core` проверяют новое поле.
+  - Сделано (сессия 48). Обе сводки берут наибольшее значение по читаемым
+    координатам и всегда пишут `unreadable=N`. Если не читается ни одна,
+    значение равно `OutsideCalibration`. Раньше `repeatability_summary`
+    при одной нечитаемой точке писала `max_range=OutsideCalibration`
+    и скрывала читаемые. Общий тип `Worst`; строки `repeatability`
+    и `approach` вынесены из `write_report` в `write_cycles`, сводка
+    контроля — в `write_check_summary`. Правило описано в
+    [MECHANICAL.md](MECHANICAL.md).
+  - Тесты: `mechanical_points::tests::cycle_summaries_take_the_readable_and_count_the_rest`
+    (нечитаемый повтор и пара, все читаемые, ни одной читаемой).
+    Репетиция с люфтом проверяет `approach_summary coordinates=14 … unreadable=1`.
+    Прошли `mechanical_points::` (7), `adc_replay` (13), `bench_two_approaches`
+    (1), `one_calibration_reads_both_travel_directions_…` (1). Хостовый
+    `cargo check --bins --tests` без предупреждений.
 
-- [ ] **Прорепетировать стол Midpoint: повторяемость нескольких циклов.** Пятая фаза направления 4, на `Board` и шкале предыдущего пункта. Модели нужен параметр числа циклов и малого сдвига сердечника между ними, например `travel-passes --cycles N --cycle-offset-um d`. Цикл k стоит в x + k·d на подъёме и в x + k·d + B на спуске, история материала идёт подряд через все циклы. Поток платы из N циклов проходит `adc-capture midpoint --profile --mechanical`, строки `M` совпадают с пересчётом хоста. Повторяемость отчёта `mechanical-points` по площадкам одного направления сверяется с k·d модели, `up_minus_down_um` остаётся ≈ −B в каждом цикле. Python-тест на коротком ходе проверяет положения сердечника по циклам. Прогон N циклов занимает около N·71 с, поэтому N = 2 и ход сократить до точек `fit` плюс две контрольные.
+- [ ] **Циклы со сдвигом сердечника в `travel-passes`.** Пятая фаза направления 4, модель для следующего пункта. Добавить `travel-passes --cycles N --cycle-offset-um d` рядом с `--backlash-um B`. Цикл k (с нуля) стоит в x + k·d на подъёме и в x + k·d + B на спуске. История материала идёт подряд через все циклы. Строка `pass` получает номер цикла. Так же, как площадка, он записывается отдельным полем, и разбор `tests/support/coupled.rs` его читает. Нужен и сокращённый ход, например `--points fit+2`: N циклов полного хода занимают около N·71 с. Проверка: Python-тест на коротком ходе (2 цикла, 3 площадки) сверяет положения сердечника по циклам и совпадение второго цикла с первым в тех же положениях до 10⁻⁶. Rust-тест проверяет разбор строки с циклом.
+
+- [ ] **Прорепетировать стол Midpoint: повторяемость нескольких циклов.** Шестая фаза направления 4, на модели циклов и `Board` из `bench_two_approaches_read_the_backlash_of_the_core`. Поток платы из N циклов проходит `adc-capture midpoint --profile --mechanical`, строки `M` совпадают с пересчётом хоста. Повторяемость отчёта `mechanical-points` по площадкам одного направления сверяется с k·d модели, `up_minus_down_um` остаётся ≈ −B в каждом цикле. Python-тест на коротком ходе проверяет положения сердечника по циклам. Прогон N циклов занимает около N·71 с, поэтому N = 2 и ход сократить до точек `fit` плюс две контрольные.
 
 ### Остаток прежней очереди: сцены Renode
 

@@ -732,7 +732,40 @@ fn write_report(
         }
     }
     calibration.write_summary(&mut out)?;
+    write_cycles(&mut out, plan, readings)?;
+    write_check_summary(out, plan, checks)
+}
 
+/// Largest readable value of a summary and the members that do not read.
+/// A summary names both: the largest alone would hide a coordinate that
+/// fell outside the calibration, and `OutsideCalibration` alone would hide
+/// the ones that read.
+#[derive(Default)]
+struct Worst {
+    value:      Option<f64>,
+    unreadable: usize,
+}
+
+impl Worst {
+    fn read(&mut self, value: f64) {
+        self.value = Some(self.value.map_or(value, |worst| worst.max(value)));
+    }
+
+    fn write(&self, mut out: impl Write, name: &str) -> std::io::Result<()> {
+        match self.value {
+            Some(worst) => write!(out, " {name}_um={worst:.6}")?,
+            None => write!(out, " {name}=OutsideCalibration")?,
+        }
+        writeln!(out, " unreadable={}", self.unreadable)
+    }
+}
+
+/// `repeatability` and `approach` lines with their summaries.
+fn write_cycles(
+    mut out: impl Write,
+    plan: &PlateauPlan,
+    readings: &[Option<Micrometers>],
+) -> std::io::Result<()> {
     // Every role takes part: a point repeated over cycles shows how well the
     // bench and the transducer return to it, whatever the table does with it.
     let mut groups = point_groups(&plan.plateaus, |_| true);
@@ -744,8 +777,7 @@ fn write_report(
             .then((a.approach == Approach::Down).cmp(&(b.approach == Approach::Down)))
     });
     let repeated: Vec<_> = groups.iter().filter(|group| group.len() >= 2).collect();
-    let mut worst_range: Option<f64> = None;
-    let mut unreadable_range = false;
+    let mut worst_range = Worst::default();
     for group in &repeated {
         let plateau = &plan.plateaus[group[0]];
         write!(
@@ -760,21 +792,18 @@ fn write_report(
                 let values = group.iter().map(|&index| readings[index].unwrap().0);
                 let low = values.clone().fold(f64::INFINITY, f64::min);
                 let high = values.fold(f64::NEG_INFINITY, f64::max);
-                worst_range = Some(worst_range.unwrap_or(0.).max(high - low));
+                worst_range.read(high - low);
                 writeln!(out, " mean_um={mean_reading:+.6} range_um={:.6}", high - low)?;
             }
             None => {
-                unreadable_range = true;
+                worst_range.unreadable += 1;
                 writeln!(out, " range=OutsideCalibration")?;
             }
         }
     }
     if !repeated.is_empty() {
         write!(out, "repeatability_summary points={}", repeated.len())?;
-        match worst_range {
-            Some(worst) if !unreadable_range => writeln!(out, " max_range_um={worst:.6}")?,
-            _ => writeln!(out, " max_range=OutsideCalibration")?,
-        }
+        worst_range.write(&mut out, "max_range")?;
     }
 
     // The model does not produce a two-way difference; only the bench does.
@@ -792,7 +821,7 @@ fn write_report(
         .filter(|p| p.approach == Approach::Up && group_at(p.position, Approach::Down).is_some())
         .map(|p| p.position)
         .collect();
-    let mut worst: Option<f64> = None;
+    let mut worst = Worst::default();
     for position in &both {
         let up = group_reading(group_at(*position, Approach::Up).unwrap(), readings);
         let down = group_reading(group_at(*position, Approach::Down).unwrap(), readings);
@@ -800,23 +829,26 @@ fn write_report(
         match (up, down) {
             (Some(up), Some(down)) => {
                 let difference = up - down;
-                worst = Some(worst.unwrap_or(0.).max(difference.abs()));
+                worst.read(difference.abs());
                 writeln!(
                     out,
                     " up_um={up:+.6} down_um={down:+.6} up_minus_down_um={difference:+.6}"
                 )?;
             }
-            _ => writeln!(out, " up_minus_down=OutsideCalibration")?,
+            _ => {
+                worst.unreadable += 1;
+                writeln!(out, " up_minus_down=OutsideCalibration")?;
+            }
         }
     }
     if !both.is_empty() {
         write!(out, "approach_summary coordinates={}", both.len())?;
-        match worst {
-            Some(worst) => writeln!(out, " max_abs_up_minus_down_um={worst:.6}")?,
-            None => writeln!(out, " max_abs_up_minus_down=OutsideCalibration")?,
-        }
+        worst.write(&mut out, "max_abs_up_minus_down")?;
     }
+    Ok(())
+}
 
+fn write_check_summary(mut out: impl Write, plan: &PlateauPlan, checks: &CheckErrors) -> std::io::Result<()> {
     if checks.plateaus > 0 {
         write!(out, "check_summary plateaus={}", checks.plateaus)?;
         match checks.worst {
@@ -954,7 +986,58 @@ mod tests {
         WindowSink,
         table,
         table_points,
+        write_cycles,
     };
+
+    /// Both summaries take the largest over the members that read and
+    /// count the rest; with none readable the value is `OutsideCalibration`.
+    #[test]
+    fn cycle_summaries_take_the_readable_and_count_the_rest() {
+        let plan = PlateauPlan::parse(
+            "lvdt-plateaus-v1\n\
+             0 up 1 100 fit 1\n\
+             0 up 101 200 fit 2\n\
+             10 up 201 300 fit 1\n\
+             10 up 301 400 fit 2\n\
+             0 down 401 500 check 1\n\
+             10 down 501 600 check 1\n",
+        )
+        .unwrap();
+        let summaries = |readings: [Option<f64>; 6]| {
+            let readings = readings.map(|x| x.map(Micrometers));
+            let mut out = Vec::new();
+            write_cycles(&mut out, &plan, &readings).unwrap();
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("_summary "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        // The second cycle of 10 µm up falls outside: its range and its
+        // two-way difference do not read, those of 0 µm do.
+        assert_eq!(
+            summaries([Some(0.1), Some(0.3), Some(10.2), None, Some(1.1), Some(12.)]),
+            [
+                "repeatability_summary points=2 max_range_um=0.200000 unreadable=1",
+                "approach_summary coordinates=2 max_abs_up_minus_down_um=0.900000 unreadable=1",
+            ]
+        );
+        assert_eq!(
+            summaries([Some(0.1), Some(0.3), Some(10.2), Some(10.4), Some(1.1), Some(12.)]),
+            [
+                "repeatability_summary points=2 max_range_um=0.200000 unreadable=0",
+                "approach_summary coordinates=2 max_abs_up_minus_down_um=1.700000 unreadable=0",
+            ]
+        );
+        assert_eq!(
+            summaries([None; 6]),
+            [
+                "repeatability_summary points=2 max_range=OutsideCalibration unreadable=2",
+                "approach_summary coordinates=2 max_abs_up_minus_down=OutsideCalibration unreadable=2",
+            ]
+        );
+    }
 
     #[test]
     fn finder_keeps_steady_runs_and_splits_creep_failures_and_gaps() {

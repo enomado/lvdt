@@ -1020,4 +1020,14 @@ fn bench_two_approaches_read_the_backlash_of_the_core() {
         compared += 1;
     }
     assert_eq!(compared, 13, "{report}");
+    // The summary takes the 13 that read and names the one that does not.
+    let summary = report
+        .lines()
+        .find(|line| line.starts_with("approach_summary "))
+        .unwrap();
+    assert!(
+        summary.starts_with("approach_summary coordinates=14 max_abs_up_minus_down_um=")
+            && summary.ends_with(" unreadable=1"),
+        "{summary}"
+    );
 }
