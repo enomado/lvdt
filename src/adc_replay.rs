@@ -214,14 +214,17 @@ impl ReplayMode {
         self.mechanical.is_some()
     }
 
-    /// With `--mechanical`: a controller of this mode and profile that
-    /// recomputes single windows (`Firmware::measure_blocks`), and the
-    /// table that converts them.
-    pub fn window_check(&self) -> Option<(Firmware, &Calibration)> {
-        let calibration = self.mechanical.as_ref()?;
+    /// A controller of this mode and profile that recomputes single
+    /// windows, see `Firmware::measure_blocks`.
+    pub fn window_firmware(&self) -> Firmware {
         let mut firmware = Firmware::new(SMOOTHING_BLOCKS, self.profile);
         firmware.select_mode(self.mode);
-        Some((firmware, calibration))
+        firmware
+    }
+
+    /// The table of `--mechanical`.
+    pub fn mechanical(&self) -> Option<&Calibration> {
+        self.mechanical.as_ref()
     }
 
     /// Readout mode and electrical profile for `replay_events`.

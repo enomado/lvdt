@@ -136,8 +136,10 @@ struct Board {
 /// The loop of `adc_dma` in src/main.rs on a model of the bench: the core
 /// stands on plateaus up the travel and back down, three times. The board
 /// converts frames with `mechanical`. While the block number is in `stall`
-/// the host reads nothing, so the ADC queue fills and drops blocks.
-fn run_board(mechanical: Option<MechanicalScale>, stall: Range<u32>) -> Board {
+/// the host reads nothing, so the ADC queue fills and drops blocks. Block
+/// `corrupt` reaches the host with one byte of a sample flipped, after the
+/// firmware used the intact copy.
+fn run_board(mechanical: Option<MechanicalScale>, stall: Range<u32>, corrupt: Option<u32>) -> Board {
     let link = StreamLink::new();
     let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
     let (mut capture, mut writer) = stream::split(&link, &mut adc, &mut samples, mechanical);
@@ -180,7 +182,12 @@ fn run_board(mechanical: Option<MechanicalScale>, stall: Range<u32>) -> Board {
                 let block = period(actual + offset, amplitude, before, acquired, switch);
                 let event = DmaEvent::Ready(&block);
                 let outcome = firmware.push_dma(event, &mut pga, ReadoutMode::Separate, evidence);
-                if capture.record_dma(event, acquired) {
+                let mut block = block;
+                if corrupt == Some(number) {
+                    // Bit 11 of the first channel's sample: a 2048-count step.
+                    block[LUT_LEN / 3] ^= 0x0800;
+                }
+                if capture.record_dma(DmaEvent::Ready(&block), acquired) {
                     let mixed = board.mixed.contains(&number);
                     board.recording.extend(number.to_le_bytes());
                     board.recording.extend([
@@ -240,7 +247,7 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 #[test]
 fn bench_path_from_board_stream_to_generated_scale() {
-    let board = run_board(None, 0..0);
+    let board = run_board(None, 0..0, None);
     assert!(board.dropped.is_empty());
     let gains: Vec<_> = board.gains.iter().map(|(_, gain)| gain.as_num()).collect();
     assert_eq!(gains, [8, 4], "AGC: {:?}", board.gains);
@@ -435,11 +442,12 @@ fn bench_path_from_board_stream_to_generated_scale() {
         .output()
         .unwrap();
     assert!(host.status.success(), "{host:?}");
-    // The board ran without a scale: its lines carry no position.
+    // The board ran without a scale: its lines carry no position, and their
+    // A/B fields match the host's recomputation of every window.
     let check = text(host.stderr.clone());
     assert!(
         check.contains(&format!(
-            "mechanical_lines matched=0 mismatched=0 unmatched=0 other_axis=0 without_position={}\n",
+            "board_lines matched={0} mismatched=0 unmatched=0 positions=0 other_axis=0 without_position={0}\n",
             board.frames.len()
         )),
         "{check}"
@@ -505,7 +513,7 @@ fn bench_path_from_board_stream_to_generated_scale() {
     // every line `M` and finds the board's position in each window that
     // reached it whole.
     let stall = 4 * PLATEAU_BLOCKS + 3 * PLATEAU_BLOCKS + 100..4 * PLATEAU_BLOCKS + 3 * PLATEAU_BLOCKS + 300;
-    let calibrated = run_board(Some(scale), stall.clone());
+    let calibrated = run_board(Some(scale), stall.clone(), None);
     assert!(!calibrated.dropped.is_empty());
     assert!(
         calibrated
@@ -528,36 +536,52 @@ fn bench_path_from_board_stream_to_generated_scale() {
         .count();
     let expected_unmatched = calibrated.frames.len() - expected_matched;
     assert!(expected_unmatched >= 3, "{expected_unmatched}");
-    let capture = |table: &Path, name: &str| {
+    // Capture of a board stream through a pseudo-terminal, with the host
+    // table or without one.
+    let capture = |board: &Board, table: Option<&Path>, name: &str| {
         let (mut master, slave) = TTYPort::pair().unwrap();
         master.set_timeout(Duration::from_secs(3)).unwrap();
-        let blocks = (calibrated.recording.len() / (6 + 4 * LUT_LEN)).to_string();
-        let child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
-            .args(["adc-capture", "separate", "--mechanical"])
-            .arg(table)
+        let blocks = (board.recording.len() / (6 + 4 * LUT_LEN)).to_string();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
+        command.args(["adc-capture", "separate"]);
+        if let Some(table) = table {
+            command.arg("--mechanical").arg(table);
+        }
+        let child = command
             .args(["--port", &slave.name().unwrap(), "--blocks", &blocks])
             .arg(path(name))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        for chunk in calibrated.wire.chunks(4096) {
+        for chunk in board.wire.chunks(4096) {
             master.write_all(chunk).unwrap();
         }
         child.wait_with_output().unwrap()
     };
-    let same = capture(&path("travel.txt"), "calibrated.adc");
+    let same = capture(&calibrated, Some(&path("travel.txt")), "calibrated.adc");
     assert!(same.status.success(), "{same:?}");
     assert!(fs::read(path("calibrated.adc")).unwrap() == calibrated.recording);
     let check = text(same.stderr);
     assert!(
         check.contains(&format!(
-            "mechanical_lines matched={expected_matched} mismatched=0 unmatched={expected_unmatched} \
-             other_axis=0 without_position=0\n"
+            "board_lines matched={expected_matched} mismatched=0 unmatched={expected_unmatched} \
+             positions={expected_matched} other_axis=0 without_position=0\n"
         )),
         "{check}"
     );
     eprintln!("{check}");
+    // Without the table the same lines compare by their A/B fields.
+    let electrical = capture(&calibrated, None, "electrical.adc");
+    assert!(electrical.status.success(), "{electrical:?}");
+    let check = text(electrical.stderr);
+    assert!(
+        check.contains(&format!(
+            "board_lines matched={expected_matched} mismatched=0 unmatched={expected_unmatched} \
+             positions=0 other_axis=0 without_position=0\n"
+        )),
+        "{check}"
+    );
     // The replay restarts its windows after the gap, so it reports other
     // windows than the board around the stall; the check compares the
     // board's own windows.
@@ -576,24 +600,42 @@ fn bench_path_from_board_stream_to_generated_scale() {
         .output()
         .unwrap();
     assert!(line.status.success(), "{line:?}");
-    let other = capture(&path("line.txt"), "other.adc");
+    let other = capture(&calibrated, Some(&path("line.txt")), "other.adc");
     assert!(!other.status.success(), "{other:?}");
     assert!(!other.stdout.is_empty(), "кадры replay выводятся до ошибки");
     let check = text(other.stderr);
     let summary = check
         .lines()
-        .find(|line| line.starts_with("mechanical_lines "))
+        .find(|line| line.starts_with("board_lines "))
         .unwrap();
     let mismatched: usize = field(summary, "mismatched=").unwrap().parse().unwrap();
     let matched: usize = field(summary, "matched=").unwrap().parse().unwrap();
     assert!(mismatched > expected_matched / 2, "{check}");
     assert_eq!(matched + mismatched, expected_matched, "{check}");
-    assert!(check.contains("\nmechanical_mismatch block="), "{check}");
+    assert!(check.contains("\nline_mismatch board=\""), "{check}");
     eprintln!("{check}");
     assert!(
         check.contains(&format!(
-            "положение платы расходится с пересчётом хоста в {mismatched} из {expected_matched} сопоставленных строк M"
+            "строки M платы расходятся с пересчётом хоста в {mismatched} из {expected_matched} сопоставленных"
         )),
         "{check}"
     );
+
+    // 7. One byte of block 100 is flipped on the way to the host, after the
+    // firmware averaged the intact block into the window ending at 130.
+    // Only that line differs, in its A/B fields, even without a table.
+    let corrupted = run_board(Some(scale), 0..0, Some(100));
+    assert!(corrupted.dropped.is_empty());
+    let damaged = capture(&corrupted, None, "corrupted.adc");
+    assert!(!damaged.status.success(), "{damaged:?}");
+    let check = text(damaged.stderr);
+    assert!(
+        check.contains(&format!(
+            "board_lines matched={} mismatched=1 unmatched=0 positions=0 other_axis=0 without_position=0\n",
+            corrupted.frames.len() - 1
+        )),
+        "{check}"
+    );
+    assert!(check.contains("\nline_mismatch board=\"130 "), "{check}");
+    eprintln!("{check}");
 }

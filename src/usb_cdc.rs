@@ -27,12 +27,14 @@ pub struct BlockNumber(pub u32);
 /// `block` is the `A` record number of the window's last block. The window
 /// is the `SMOOTHING_BLOCKS` records `N − 63 ..= N`: the firmware restarts a
 /// window on every DMA loss, and a loss skips at least one `A` number, so
-/// the window's blocks carry consecutive numbers. The host recomputes it from
-/// a recording with `adc-capture --mechanical`.
+/// the window's blocks carry consecutive numbers. `adc-capture` recomputes
+/// the window from its recording and prints the line with this function to
+/// compare it with the board's.
 ///
 /// `position` is None on a board without a mechanical calibration, and the
 /// line ends after `block=`. With a calibration the line ends in the field
-/// `adc-replay --mechanical` prints for the frame, see `write_position`.
+/// `adc-replay --mechanical` prints for the frame: `position_um=` with six
+/// decimals, or `position_unavailable=` with the reason.
 pub fn format_sample<const N: usize>(
     sample: DemodulatedSample,
     block: BlockNumber,
@@ -48,24 +50,12 @@ pub fn format_sample<const N: usize>(
         "{} {:.3} {:.1} {:.3} {:.1} block={}",
         sample.sequence, a.mag_pct, a.phase_mrad, b.mag_pct, b.phase_mrad, block.0,
     )?;
-    if let Some(position) = position {
-        out.write_char(' ')?;
-        write_position(out, position)?;
-    }
-    out.write_str("\r\n")
-}
-
-/// Position field of a measurement line: `position_um=` with six decimals,
-/// or `position_unavailable=` with the reason. The host formats its own
-/// conversion of a window the same way to compare it with the board's.
-pub fn write_position(
-    out: &mut impl core::fmt::Write,
-    position: Result<Micrometers, PositionUnavailable>,
-) -> core::fmt::Result {
     match position {
-        Ok(x) => write!(out, "position_um={:+.6}", x.0),
-        Err(reason) => write!(out, "position_unavailable={reason:?}"),
-    }
+        None => Ok(()),
+        Some(Ok(x)) => write!(out, " position_um={:+.6}", x.0),
+        Some(Err(reason)) => write!(out, " position_unavailable={reason:?}"),
+    }?;
+    out.write_str("\r\n")
 }
 
 #[cfg(test)]

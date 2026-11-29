@@ -21,11 +21,12 @@ use lvdt::firmware::{
 };
 use lvdt::usb_cdc::stream::{
     ADC_RECORD_BYTES,
+    LINE_BYTES,
     WIRE_BYTES,
 };
 use lvdt::usb_cdc::{
     BlockNumber,
-    write_position,
+    format_sample,
 };
 
 use crate::adc_replay::{
@@ -90,10 +91,9 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
     report.write(io::stderr().lock())?;
     // A damaged recording skips the check; the replay below reports it.
     file.rewind().map_err(file_error)?;
-    let check = mode.window_check().and_then(|(firmware, calibration)| {
-        let blocks = read_blocks(BufReader::new(&mut file), &RecordingGains::PerBlock).ok()?;
-        Some(LineCheck::run(&report.lines, &blocks, &firmware, calibration))
-    });
+    let check = read_blocks(BufReader::new(&mut file), &RecordingGains::PerBlock)
+        .ok()
+        .map(|blocks| LineCheck::run(&report.lines, &blocks, &mode.window_firmware(), mode.mechanical()));
     file.rewind().map_err(file_error)?;
     replay(BufReader::new(file), &mut *out, mode, RecordingGains::PerBlock)?;
     out.flush()?;
@@ -111,7 +111,7 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
     }
     if let Some(check) = check.filter(|check| check.mismatched > 0) {
         return Err(format!(
-            "положение платы расходится с пересчётом хоста в {} из {} сопоставленных строк M",
+            "строки M платы расходятся с пересчётом хоста в {} из {} сопоставленных",
             check.mismatched,
             check.matched + check.mismatched
         )
@@ -120,8 +120,12 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
     Ok(())
 }
 
-/// A measurement line `M` of the board, as far as the check needs it.
+/// A measurement line `M` of the board.
 struct BoardLine {
+    /// The line without `\r\n`; empty when it is not UTF-8.
+    text:     String,
+    /// `seq`, the firmware's number of the window's last block.
+    sequence: Option<u32>,
     /// `block=` of the line; streams written before the field lack it.
     block:    Option<BlockNumber>,
     /// Position field; a board without a mechanical calibration has none.
@@ -130,32 +134,49 @@ struct BoardLine {
 
 impl BoardLine {
     fn parse(line: &[u8]) -> Self {
-        let text = std::str::from_utf8(line).unwrap_or("");
-        let block = text
-            .split_whitespace()
+        let text = std::str::from_utf8(line).unwrap_or("").trim_end().to_owned();
+        let mut fields = text.split_whitespace();
+        let sequence = fields.next().and_then(|seq| seq.parse().ok());
+        let block = fields
+            .clone()
             .find_map(|field| field.strip_prefix("block="))
             .and_then(|number| number.parse().ok())
             .map(BlockNumber);
-        let position = text
-            .split_whitespace()
+        let position = fields
             .find(|field| field.starts_with("position_um=") || field.starts_with("position_unavailable="))
             .map(str::to_owned);
-        Self { block, position }
+        Self {
+            text,
+            sequence,
+            block,
+            position,
+        }
+    }
+
+    /// The fields up to `block=N`: the window's A/B amplitudes and phases.
+    fn electrical(&self) -> &str {
+        self.text
+            .split_once(" position_")
+            .map_or(&self.text, |(electrical, _)| electrical)
     }
 }
 
 /// Mismatching lines printed in full.
 const MISMATCH_EXAMPLES: usize = 5;
 
-/// Board positions against the host's conversion of the same windows.
+/// Board lines against the host's recomputation of the same windows.
 #[derive(Default)]
 struct LineCheck {
     matched:          usize,
     mismatched:       usize,
     /// The window is not wholly in the recording, or the line has no
-    /// `block=`.
+    /// `seq` or `block=`.
     unmatched:        usize,
-    /// The board read in the other mode, which the host cannot replay.
+    /// Compared lines whose position was compared too: the board line has
+    /// one and the host has the table.
+    positions:        usize,
+    /// Compared lines of a board reading the other mode (`OtherAxis`),
+    /// which the host does not replay; their A/B fields still compare.
     other_axis:       usize,
     without_position: usize,
     examples:         Vec<String>,
@@ -163,47 +184,60 @@ struct LineCheck {
 
 impl LineCheck {
     /// The window of a line with `block=N` is the records `N − 63 ..= N`,
-    /// see `usb_cdc::format_sample`. Its position under the host table is
-    /// formatted like the board's field and compared as text.
+    /// see `usb_cdc::format_sample`. The host recomputes it with the line's
+    /// `seq`, formats the line like the board and compares the text: the
+    /// A/B fields always, the position when both sides have one.
     fn run(
         lines: &[BoardLine],
         blocks: &[RecordedBlock],
         firmware: &Firmware,
-        calibration: &Calibration,
+        calibration: Option<&Calibration>,
     ) -> Self {
         let mut check = Self::default();
         for line in lines {
-            let Some(board) = &line.position else {
-                check.without_position += 1;
-                continue;
-            };
-            if board == "position_unavailable=OtherAxis" {
-                check.other_axis += 1;
-                continue;
-            }
-            let Some((block, window)) = line
-                .block
-                .and_then(|block| Some((block, board_window(blocks, block)?)))
+            let Some((sequence, block, window)) = line
+                .sequence
+                .zip(line.block)
+                .and_then(|(sequence, block)| Some((sequence, block, board_window(blocks, block)?)))
             else {
                 check.unmatched += 1;
                 continue;
             };
             let last = window.last().expect("a window holds SMOOTHING_BLOCKS records");
-            // The sequence number only labels the frame; the position does
-            // not depend on it.
             let frame =
-                firmware.measure_blocks(window.iter().map(|b| &b.words), block.0, last.gains, EVIDENCE);
-            let mut host = String::new();
-            write_position(&mut host, calibration.position(&frame)).expect("String accepts any text");
-            if host == *board {
+                firmware.measure_blocks(window.iter().map(|b| &b.words), sequence, last.gains, EVIDENCE);
+            let position = match (line.position.as_deref(), calibration) {
+                (None, _) => {
+                    check.without_position += 1;
+                    None
+                }
+                (Some("position_unavailable=OtherAxis"), _) => {
+                    check.other_axis += 1;
+                    None
+                }
+                (Some(_), Some(calibration)) => {
+                    check.positions += 1;
+                    Some(calibration.position(&frame))
+                }
+                (Some(_), None) => None,
+            };
+            let board = if position.is_some() {
+                line.text.as_str()
+            } else {
+                line.electrical()
+            };
+            let mut host = heapless::String::<LINE_BYTES>::new();
+            format_sample(frame.window.sample, block, position, &mut host)
+                .expect("measurement line fits LINE_BYTES");
+            let host = host.trim_end();
+            if host == board {
                 check.matched += 1;
             } else {
                 check.mismatched += 1;
                 if check.examples.len() < MISMATCH_EXAMPLES {
-                    check.examples.push(format!(
-                        "mechanical_mismatch block={} board={board} host={host}",
-                        block.0
-                    ));
+                    check
+                        .examples
+                        .push(format!("line_mismatch board=\"{board}\" host=\"{host}\""));
                 }
             }
         }
@@ -213,8 +247,13 @@ impl LineCheck {
     fn write(&self, mut diagnostics: impl Write) -> io::Result<()> {
         writeln!(
             diagnostics,
-            "mechanical_lines matched={} mismatched={} unmatched={} other_axis={} without_position={}",
-            self.matched, self.mismatched, self.unmatched, self.other_axis, self.without_position,
+            "board_lines matched={} mismatched={} unmatched={} positions={} other_axis={} without_position={}",
+            self.matched,
+            self.mismatched,
+            self.unmatched,
+            self.positions,
+            self.other_axis,
+            self.without_position,
         )?;
         for example in &self.examples {
             writeln!(diagnostics, "{example}")?;
@@ -362,44 +401,104 @@ mod tests {
         ReadoutMode,
         SMOOTHING_BLOCKS,
     };
-    use lvdt::usb_cdc::BlockNumber;
+    use lvdt::iq::pack_dual_adc;
+    use lvdt::lut::{
+        ADC_MID_SCALE,
+        SINE_LUT_I16,
+    };
+    use lvdt::mechanical_scale::PositionUnavailable;
+    use lvdt::pga::PgaGain;
+    use lvdt::usb_cdc::stream::LINE_BYTES;
+    use lvdt::usb_cdc::{
+        BlockNumber,
+        format_sample,
+    };
 
     use super::{
         BoardLine,
         LineCheck,
     };
+    use crate::adc_replay::{
+        EVIDENCE,
+        RecordedBlock,
+    };
     use crate::mechanical::Calibration;
 
     #[test]
-    fn lines_without_block_or_window_stay_unmatched() {
-        // A stream from firmware before `block=`: five fields and the position.
-        let old = BoardLine::parse(b"66 12.000 1.0 13.000 2.0 position_um=+1.000000\r\n");
-        assert_eq!(old.block, None);
-        assert_eq!(old.position.as_deref(), Some("position_um=+1.000000"));
-        let bare = BoardLine::parse(b"66 12.000 1.0 13.000 2.0 block=70\r\n");
-        assert_eq!(
-            (bare.block, bare.position.as_deref()),
-            (Some(BlockNumber(70)), None)
-        );
-        let other = BoardLine::parse(b"66 12.000 1.0 13.000 2.0 block=70 position_unavailable=OtherAxis\r\n");
-        let missing =
-            BoardLine::parse(b"66 12.000 1.0 13.000 2.0 block=70 position_unavailable=NoReading\r\n");
-        let early = BoardLine::parse(b"6 12.000 1.0 13.000 2.0 block=6 position_unavailable=NoReading\r\n");
-
+    fn lines_compare_by_window_and_old_lines_stay_unmatched() {
+        // Blocks 7..=70 hold one window of in-phase sines, A at half of B.
+        let words = SINE_LUT_I16.map(|sine| {
+            let sample = |divisor| (i32::from(ADC_MID_SCALE) + i32::from(sine) / divisor) as u16;
+            pack_dual_adc(sample(32), sample(16))
+        });
+        let blocks: Vec<RecordedBlock> = (7..=70)
+            .map(|number| {
+                RecordedBlock {
+                    number: BlockNumber(number),
+                    gains: (PgaGain::X2, PgaGain::X2),
+                    mixed: false,
+                    words,
+                }
+            })
+            .collect();
         let calibration =
             Calibration::parse("lvdt-mechanical-v1 separate-ratio\n-10 -0.5\n0 0\n10 0.5\n").unwrap();
         let mut firmware = Firmware::new(SMOOTHING_BLOCKS, None);
         firmware.select_mode(ReadoutMode::Separate);
-        let check = LineCheck::run(&[old, bare, other, missing, early], &[], &firmware, &calibration);
+        let frame = firmware.measure_blocks(
+            blocks.iter().map(|b| &b.words),
+            68,
+            (PgaGain::X2, PgaGain::X2),
+            EVIDENCE,
+        );
+        let line = |position| {
+            let mut text = heapless::String::<LINE_BYTES>::new();
+            format_sample(frame.window.sample, BlockNumber(70), position, &mut text).unwrap();
+            BoardLine::parse(text.as_bytes())
+        };
+        let x = calibration.position(&frame);
+        assert!(x.is_ok(), "{x:?}");
+        let board = line(Some(x));
+        assert!(board.text.starts_with("68 ") && board.text.contains(" block=70 position_um="));
+        let mut corrupted = line(Some(x));
+        corrupted.text = corrupted.text.replacen("68 ", "68 1", 1);
+        // A board without a table and a board reading the other mode still
+        // compare their A/B fields.
+        let bare = line(None);
         assert_eq!(
+            (bare.block, bare.position.as_deref()),
+            (Some(BlockNumber(70)), None)
+        );
+        let other = line(Some(Err(PositionUnavailable::OtherAxis)));
+        assert_eq!(other.electrical(), bare.text);
+        // Lines from firmware before `block=`, and a window that starts
+        // before the recording.
+        let old = BoardLine::parse(b"66 12.000 1.0 13.000 2.0 position_um=+1.000000\r\n");
+        assert_eq!(old.block, None);
+        let early = BoardLine::parse(b"6 12.000 1.0 13.000 2.0 block=69\r\n");
+
+        let lines = [board, corrupted, bare, other, old, early];
+        let check = LineCheck::run(&lines, &blocks, &firmware, Some(&calibration));
+        let counts = |check: &LineCheck| {
             [
                 check.matched,
                 check.mismatched,
                 check.unmatched,
+                check.positions,
                 check.other_axis,
-                check.without_position
-            ],
-            [0, 0, 3, 1, 1]
+                check.without_position,
+            ]
+        };
+        assert_eq!(counts(&check), [3, 1, 2, 2, 1, 1]);
+        assert_eq!(check.examples.len(), 1);
+        assert!(
+            check.examples[0].starts_with("line_mismatch board=\"68 1"),
+            "{:?}",
+            check.examples
         );
+        // Without the host table only the A/B fields compare: the
+        // corrupted line still differs there.
+        let check = LineCheck::run(&lines, &blocks, &firmware, None);
+        assert_eq!(counts(&check), [3, 1, 2, 0, 1, 1]);
     }
 }

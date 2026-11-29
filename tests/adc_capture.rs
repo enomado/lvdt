@@ -9,11 +9,11 @@ use std::process::{
 };
 use std::time::Duration;
 
-use lvdt::firmware::Firmware;
-use lvdt::iq::{
-    DemodulatedSample,
-    pack_dual_adc,
+use lvdt::firmware::{
+    Firmware,
+    SMOOTHING_BLOCKS,
 };
+use lvdt::iq::pack_dual_adc;
 use lvdt::lut::{
     ADC_MID_SCALE,
     SINE_LUT_I16,
@@ -21,7 +21,6 @@ use lvdt::lut::{
 use lvdt::measurement::{
     DiagnosticEvidence,
     ExcitationEvidence,
-    MeasuredWindow,
     SensorIntegrity,
 };
 use lvdt::pga::PgaGain;
@@ -106,15 +105,12 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
         let (words, gain) = if number < 69 { (&before, x2) } else { (&after, x4) };
         assert!(capture.record_dma(DmaEvent::Ready(words), (gain, gain)));
         if number == 68 {
-            let frame = Firmware::new(1, None).measure_window(
-                MeasuredWindow {
-                    sample: DemodulatedSample {
-                        sequence: 68,
-                        ..Default::default()
-                    },
-                    gain_a: x2,
-                    gain_b: x2,
-                },
+            // The window 5..=68 of the identical `before` periods, which
+            // `adc-capture` recomputes from the recording to check the line.
+            let frame = Firmware::new(SMOOTHING_BLOCKS, None).measure_blocks(
+                std::iter::repeat_n(&before, SMOOTHING_BLOCKS as usize),
+                68,
+                (x2, x2),
                 DiagnosticEvidence {
                     excitation: ExcitationEvidence::Unverified,
                     sensor:     SensorIntegrity::Unverified,
@@ -157,7 +153,8 @@ fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
     assert_eq!(fs::read(&captured_file).unwrap(), expected_adc);
     assert_eq!(
         from_file.stderr,
-        b"usb adc_blocks=198 malformed_records=2 truncated_record=true dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n"
+        b"usb adc_blocks=198 malformed_records=2 truncated_record=true dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n\
+          board_lines matched=1 mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=1\n"
     );
 
     let (mut master, slave) = TTYPort::pair().unwrap();
@@ -185,7 +182,8 @@ fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
     assert_eq!(fs::read(&captured_port).unwrap(), expected_adc);
     assert_eq!(
         from_port.stderr,
-        b"usb adc_blocks=198 malformed_records=0 truncated_record=false dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n"
+        b"usb adc_blocks=198 malformed_records=0 truncated_record=false dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n\
+          board_lines matched=1 mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=1\n"
     );
 
     let replay = Command::new(env!("CARGO_BIN_EXE_lvdt"))
