@@ -316,6 +316,12 @@ fn field(line: &str, key: &str) -> f64 {
 /// Runs `mechanical-points separate` on a recording at fixed gains 2/2.
 /// `tag` keeps the files of concurrently running tests apart.
 fn mechanical_points(tag: &str, plan: &str, max_spread: &str, bytes: &[u8]) -> (Output, Option<String>) {
+    mechanical_points_with(tag, plan, &["--max-spread", max_spread], bytes)
+}
+
+/// `mechanical-points separate` with the `options` between the plateau
+/// file and the gains.
+fn mechanical_points_with(tag: &str, plan: &str, options: &[&str], bytes: &[u8]) -> (Output, Option<String>) {
     let dir = std::env::temp_dir();
     let [plan_path, table_path] = ["plateaus", "table"]
         .map(|name| dir.join(format!("lvdt-points-{tag}-{name}-{}.txt", std::process::id())));
@@ -324,7 +330,8 @@ fn mechanical_points(tag: &str, plan: &str, max_spread: &str, bytes: &[u8]) -> (
     let mut child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
         .args(["mechanical-points", "separate", "--plateaus"])
         .arg(&plan_path)
-        .args(["--max-spread", max_spread, "2", "2", "-"])
+        .args(options)
+        .args(["2", "2", "-"])
         .arg(&table_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -353,14 +360,26 @@ const TWO_WAY_DOWN: [i32; 7] = [30, 20, 10, 0, -10, -20, -30];
 /// above the indicated coordinate. Every 20 µm of the up pass is a fit
 /// point. Returns the recording and its plateau file.
 fn two_way_recording() -> (Vec<u8>, String) {
+    cycle_recording(&[0.])
+}
+
+/// `two_way_recording` repeated once per offset: in cycle c the core stands
+/// `offsets[c]` µm above where it stood in the single pass, on both passes.
+/// The plateau file numbers the cycles only if there are several, so one
+/// offset gives the plain five-column file.
+fn cycle_recording(offsets: &[f64]) -> (Vec<u8>, String) {
     let mut bytes = Vec::new();
     let mut plan = String::from("lvdt-plateaus-v1\n");
-    let plateaus = TWO_WAY_UP.iter().map(|&x| (x, "up", f64::from(x))).chain(
+    let pass = TWO_WAY_UP.iter().map(|&x| (x, "up", f64::from(x))).chain(
         TWO_WAY_DOWN
             .iter()
             .map(|&x| (x, "down", f64::from(x) + BACKLASH_UM)),
     );
-    for (index, (x, approach, actual)) in plateaus.enumerate() {
+    let plateaus = offsets.iter().enumerate().flat_map(|(cycle, offset)| {
+        pass.clone()
+            .map(move |(x, approach, actual)| (cycle + 1, x, approach, actual + offset))
+    });
+    for (index, (cycle, x, approach, actual)) in plateaus.enumerate() {
         let first = 1 + 200 * index as u32;
         let last = first + 199;
         record_position(&mut bytes, first..=last, |_| actual);
@@ -369,9 +388,116 @@ fn two_way_recording() -> (Vec<u8>, String) {
         } else {
             "check"
         };
-        plan.push_str(&format!("{x} {approach} {first} {last} {role}\n"));
+        plan.push_str(&format!("{x} {approach} {first} {last} {role}"));
+        if offsets.len() > 1 {
+            plan.push_str(&format!(" {cycle}"));
+        }
+        plan.push('\n');
     }
     (bytes, plan)
+}
+
+#[test]
+fn repeated_cycles_report_repeatability_two_way_offset_and_check_limit() {
+    let (up, down) = (TWO_WAY_UP, TWO_WAY_DOWN);
+    // Cycles stand 0.2 µm below, at and above the single pass. The table
+    // takes their mean, so it sees the single pass.
+    let (single_bytes, single_plan) = cycle_recording(&[0.]);
+    let (_, single_table) = mechanical_points("cycles-single", &single_plan, "0.0001", &single_bytes);
+    let single_table = single_table.unwrap();
+    let run = |offset: f64, tag| {
+        let (bytes, plan) = cycle_recording(&[-offset, 0., offset]);
+        assert!(plan.lines().nth(1).unwrap().ends_with(" fit 1"), "{plan}");
+        let (output, table) = mechanical_points_with(
+            tag,
+            &plan,
+            &["--max-spread", "0.0001", "--max-check-error", "2"],
+            &bytes,
+        );
+        let report = String::from_utf8(output.stdout.clone()).unwrap();
+        eprintln!("offset {offset}:\n{report}");
+        (output, report, table.unwrap())
+    };
+    let (output, report, table) = run(0.2, "cycles");
+    assert!(output.status.success(), "{output:?}");
+    let points = |table: &str| -> Vec<(f64, f64)> {
+        table
+            .lines()
+            .skip(1)
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| {
+                let (x, e) = l.split_once(' ').unwrap();
+                (x.parse().unwrap(), e.parse().unwrap())
+            })
+            .collect()
+    };
+    let (averaged, single) = (points(&table), points(&single_table));
+    assert_eq!(averaged.len(), 5, "{table}");
+    for ((x, e), (single_x, single_e)) in averaged.iter().zip(&single) {
+        assert_eq!(x, single_x);
+        // Within ADC quantization of the synthetic recording: 0.02 µm.
+        assert!(
+            (e - single_e).abs() < 0.02 * RATIO_PER_UM,
+            "{table}\n{single_table}"
+        );
+    }
+    // The endpoint tolerance reaches the windows of the outer cycles.
+    let tolerance = field(table.lines().next().unwrap(), "end_tolerance=");
+    assert!((tolerance / RATIO_PER_UM - 0.2).abs() < 0.02, "{table}");
+
+    let lines: Vec<_> = report.lines().collect();
+    let plateau_lines = lines.iter().filter(|l| l.starts_with("plateau ")).count();
+    assert_eq!(plateau_lines, 3 * (up.len() + down.len()), "{report}");
+    let repeatability: Vec<_> = lines.iter().filter(|l| l.starts_with("repeatability ")).collect();
+    assert_eq!(repeatability.len(), up.len() + down.len(), "{report}");
+    for line in &repeatability {
+        assert!(line.contains(" cycles=3 "), "{line}");
+        // Between cycles the core stood 0.4 µm apart.
+        assert!((field(line, "range_um=") - 0.4).abs() < 0.05, "{line}");
+    }
+    let summary = lines
+        .iter()
+        .find(|l| l.starts_with("repeatability_summary "))
+        .unwrap();
+    assert!(summary.contains(" points=16 "), "{summary}");
+    assert!((field(summary, "max_range_um=") - 0.4).abs() < 0.05, "{summary}");
+    let approach: Vec<_> = lines.iter().filter(|l| l.starts_with("approach ")).collect();
+    assert_eq!(approach.len(), down.len(), "{report}");
+    for line in &approach {
+        // The cycle offsets are common to both passes and cancel.
+        assert!(
+            (field(line, "up_minus_down_um=") + BACKLASH_UM).abs() < 0.05,
+            "{line}"
+        );
+    }
+    // The worst check is a down plateau of the upper cycle: backlash plus offset.
+    let check = lines.iter().find(|l| l.starts_with("check_summary ")).unwrap();
+    assert!(check.contains(" plateaus=33 "), "{check}");
+    assert!(check.contains(" at_approach=down at_cycle=3 "), "{check}");
+    assert!(check.ends_with(" unread_in_travel=0 beyond_travel=0"), "{check}");
+    assert!((field(check, "max_abs_error_um=") - 1.7).abs() < 0.05, "{check}");
+
+    // At ±1 µm between cycles the down checks of the upper cycle exceed the
+    // 2 µm limit. The command fails but keeps the table and the report.
+    let (output, report, table) = run(1., "cycles-inflated");
+    assert!(!output.status.success());
+    assert_eq!(points(&table).len(), 5, "{table}");
+    let check = report.lines().find(|l| l.starts_with("check_summary ")).unwrap();
+    assert!((field(check, "max_abs_error_um=") - 2.5).abs() < 0.05, "{check}");
+    let summary = report
+        .lines()
+        .find(|l| l.starts_with("repeatability_summary "))
+        .unwrap();
+    assert!((field(summary, "max_range_um=") - 2.).abs() < 0.05, "{summary}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("мкм down цикл 3: ошибка +"), "{error}");
+    assert!(error.contains("выше --max-check-error 2"), "{error}");
+    assert!(error.contains("таблица записана в "), "{error}");
+    // Only down checks of cycle 3 exceed 2 µm: 1.5 + 1 against 1.5 + 0.
+    assert!(
+        !error.contains("цикл 2:") && !error.contains(" up цикл"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -641,9 +767,14 @@ fn mechanical_points_reject_creeping_and_interrupted_plateaus_without_a_table() 
     assert!(!output.status.success());
     assert!(table.is_none());
     let error = String::from_utf8(output.stderr).unwrap();
-    assert!(error.contains("строка 3: площадка 0 мкм up: разброс "), "{error}");
     assert!(
-        error.contains("строка 4: площадка 10 мкм up: разрыв записи внутри площадки, нет блоков 451–451"),
+        error.contains("строка 3: площадка 0 мкм up цикл 1: разброс "),
+        "{error}"
+    );
+    assert!(
+        error.contains(
+            "строка 4: площадка 10 мкм up цикл 1: разрыв записи внутри площадки, нет блоков 451–451"
+        ),
         "{error}"
     );
     assert!(!error.contains("строка 2"), "{error}");

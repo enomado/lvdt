@@ -32,8 +32,8 @@ use crate::mechanical::{
 };
 
 pub const USAGE: &str = "Использование: lvdt mechanical-points <separate|midpoint|midpoint-synthetic> [калибровка] \
-                         --plateaus <файл-площадок> --max-spread <отсчёт> <gain-a gain-b|--block-gains> <запись.adc|-> \
-                         <новая-таблица.txt>\n\
+                         --plateaus <файл-площадок> --max-spread <отсчёт> [--max-check-error <мкм>] \
+                         <gain-a gain-b|--block-gains> <запись.adc|-> <новая-таблица.txt>\n\
                          Черновик файла площадок: lvdt mechanical-points <режим> [калибровка] --find-plateaus \
                          --max-spread <отсчёт> <gain-a gain-b|--block-gains> <запись.adc|->\n\
                          Калибровка задаётся как в adc-replay. Формат площадок в docs/MECHANICAL.md.";
@@ -84,6 +84,11 @@ impl Role {
     }
 }
 
+/// Pass of the bench over the travel, numbered from 1. A plateau line
+/// without a cycle column belongs to cycle 1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Cycle(u32);
+
 struct Plateau {
     line:     usize,
     position: Micrometers,
@@ -91,17 +96,46 @@ struct Plateau {
     first:    BlockNumber,
     last:     BlockNumber,
     role:     Role,
+    cycle:    Cycle,
 }
 
 impl Plateau {
     fn describe(&self) -> String {
         format!(
-            "строка {}: площадка {} мкм {}",
+            "строка {}: площадка {} мкм {} цикл {}",
             self.line,
             self.position.0,
-            self.approach.name()
+            self.approach.name(),
+            self.cycle.0
         )
     }
+
+    /// Same coordinate and approach: repeats of one point over cycles.
+    fn same_point(&self, other: &Self) -> bool {
+        self.position == other.position && self.approach == other.approach
+    }
+}
+
+/// Indices of the plateaus accepted by `keep`, grouped by coordinate and
+/// approach. Groups and their members follow the order of `plateaus`.
+fn point_groups(plateaus: &[Plateau], keep: impl Fn(&Plateau) -> bool) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (index, plateau) in plateaus.iter().enumerate().filter(|(_, p)| keep(p)) {
+        match groups
+            .iter_mut()
+            .find(|group| plateaus[group[0]].same_point(plateau))
+        {
+            Some(group) => group.push(index),
+            None => groups.push(vec![index]),
+        }
+    }
+    groups
+}
+
+fn mean(values: impl ExactSizeIterator<Item = f64>) -> f64 {
+    let count = values.len();
+    assert!(count > 0, "среднее пустой группы");
+    values.sum::<f64>() / count as f64
 }
 
 /// Plateaus sorted by block, pairwise disjoint, each at least one window long.
@@ -139,10 +173,27 @@ impl PlateauPlan {
         let mut plateaus = Vec::new();
         for (line, text) in lines {
             let fields: Vec<_> = text.split_whitespace().collect();
-            let [position, approach, first, last, role] = fields[..] else {
-                return Err(format!(
-                    "строка {line}: нужны координата в мкм, up|down, первый и последний блок, fit|check"
-                ));
+            let (position, approach, first, last, role, cycle) = match fields[..] {
+                [position, approach, first, last, role] => (position, approach, first, last, role, None),
+                [position, approach, first, last, role, cycle] => {
+                    (position, approach, first, last, role, Some(cycle))
+                }
+                _ => {
+                    return Err(format!(
+                        "строка {line}: нужны координата в мкм, up|down, первый и последний блок, fit|check \
+                         и необязательный номер цикла"
+                    ));
+                }
+            };
+            let cycle = match cycle {
+                None => Cycle(1),
+                Some(text) => {
+                    text.parse::<u32>()
+                        .ok()
+                        .filter(|&number| number >= 1)
+                        .map(Cycle)
+                        .ok_or(format!("строка {line}: номер цикла — целое число от 1"))?
+                }
             };
             let position = position
                 .parse::<f64>()
@@ -181,6 +232,7 @@ impl PlateauPlan {
                 first,
                 last,
                 role,
+                cycle,
             });
         }
         if plateaus.is_empty() {
@@ -198,14 +250,15 @@ impl PlateauPlan {
         for (index, a) in plateaus.iter().enumerate() {
             if let Some(b) = plateaus[index + 1..]
                 .iter()
-                .find(|b| b.position == a.position && b.approach == a.approach)
+                .find(|b| b.same_point(a) && b.cycle == a.cycle)
             {
                 return Err(format!(
-                    "строки {} и {}: повтор координаты {} мкм с подходом {}",
+                    "строки {} и {}: повтор координаты {} мкм с подходом {} в цикле {}",
                     a.line,
                     b.line,
                     a.position.0,
-                    a.approach.name()
+                    a.approach.name(),
+                    a.cycle.0
                 ));
             }
         }
@@ -225,13 +278,19 @@ struct Collected {
 
 /// Per-plateau mean of settled readouts.
 struct Summary {
-    mean:      ElectricalValue,
+    mean:    ElectricalValue,
+    /// Smallest and largest settled readout.
+    low:     f64,
+    high:    f64,
+    frames:  usize,
+    invalid: usize,
+}
+
+impl Summary {
     /// max − min of the settled readouts.
-    spread:    f64,
-    /// Largest distance of a settled readout from the mean.
-    deviation: f64,
-    frames:    usize,
-    invalid:   usize,
+    fn spread(&self) -> f64 {
+        self.high - self.low
+    }
 }
 
 struct Collector<'a> {
@@ -314,11 +373,10 @@ impl Collector<'_> {
                 ));
                 continue;
             }
-            let mean = values.iter().sum::<f64>() / values.len() as f64;
             summaries.push(Summary {
-                mean: ElectricalValue(mean),
-                spread,
-                deviation: (high - mean).max(mean - low),
+                mean: ElectricalValue(mean(values.iter().copied())),
+                low,
+                high,
                 frames: values.len(),
                 invalid: collected.invalid,
             });
@@ -348,7 +406,7 @@ impl Segment {
     }
 
     fn mean(&self) -> f64 {
-        self.values.iter().sum::<f64>() / self.values.len() as f64
+        mean(self.values.iter().copied())
     }
 }
 
@@ -479,27 +537,51 @@ fn observe(
     Ok(())
 }
 
+/// One table line: the fit plateaus of a coordinate and approach over all
+/// cycles.
+struct TablePoint {
+    position:  Micrometers,
+    /// Mean of the cycle means, each cycle weighted alike whatever its
+    /// window count. One cycle gives its plateau mean unchanged.
+    mean:      f64,
+    /// Largest distance of any settled window of any cycle from `mean`, so
+    /// the cycle-to-cycle spread counts as well as the spread within one.
+    deviation: f64,
+}
+
+fn table_points(plan: &PlateauPlan, summaries: &[Summary]) -> Vec<TablePoint> {
+    point_groups(&plan.plateaus, |p| p.role == Role::Fit)
+        .into_iter()
+        .map(|group| {
+            let mean = mean(group.iter().map(|&index| summaries[index].mean.0));
+            let deviation = group
+                .iter()
+                .map(|&index| (summaries[index].high - mean).max(mean - summaries[index].low))
+                .fold(0., f64::max);
+            TablePoint {
+                position: plan.plateaus[group[0]].position,
+                mean,
+                deviation,
+            }
+        })
+        .collect()
+}
+
 /// Excess beyond the endpoint means that still covers every settled window
-/// of the two outermost fit plateaus: their largest deviation from the mean
-/// plus the 5·10⁻⁷ rounding of the printed mean, rounded up to the printed
-/// six decimals with one more unit for the decimal round trip. None if both
-/// endpoint plateaus read alike in every window; the printed-endpoint rule
-/// of the calibration then covers the rounding.
-fn end_tolerance(plan: &PlateauPlan, summaries: &[Summary]) -> Option<f64> {
-    let fit = || {
-        plan.plateaus
-            .iter()
-            .zip(summaries)
-            .filter(|(p, _)| p.role == Role::Fit)
-    };
+/// of the two outermost fit points: their largest deviation from the table
+/// mean plus the 5·10⁻⁷ rounding of the printed mean, rounded up to the
+/// printed six decimals with one more unit for the decimal round trip. None
+/// if both endpoints read alike in every window of every cycle; the
+/// printed-endpoint rule of the calibration then covers the rounding.
+fn end_tolerance(points: &[TablePoint]) -> Option<f64> {
     let ends = [
-        fit().min_by(|a, b| a.0.position.0.total_cmp(&b.0.position.0)),
-        fit().max_by(|a, b| a.0.position.0.total_cmp(&b.0.position.0)),
+        points.iter().min_by(|a, b| a.position.0.total_cmp(&b.position.0)),
+        points.iter().max_by(|a, b| a.position.0.total_cmp(&b.position.0)),
     ];
     let deviation = ends
         .into_iter()
         .flatten()
-        .map(|(_, summary)| summary.deviation)
+        .map(|point| point.deviation)
         .fold(0., f64::max);
     (deviation > 0.).then(|| ((deviation + 5e-7) * 1e6).ceil() / 1e6 + 1e-6)
 }
@@ -508,46 +590,134 @@ fn end_tolerance(plan: &PlateauPlan, summaries: &[Summary]) -> Option<f64> {
 /// six decimals like `adc-replay` frames, so a plateau of one window gives
 /// the line that would be copied from the replay by hand.
 fn table(axis: Axis, plan: &PlateauPlan, summaries: &[Summary]) -> String {
+    let points = table_points(plan, summaries);
     let mut text = format!("lvdt-mechanical-v1 {}", axis.name());
     if let Some(degree) = &plan.degree {
         text.push(' ');
         text.push_str(degree);
     }
-    if let Some(tolerance) = end_tolerance(plan, summaries) {
+    if let Some(tolerance) = end_tolerance(&points) {
         text.push_str(&format!(" end_tolerance={tolerance:.6}"));
     }
-    text.push_str("\n# mechanical-points: среднее установившихся окон площадок fit\n");
-    for (plateau, summary) in plan.plateaus.iter().zip(summaries) {
-        if plateau.role == Role::Fit {
-            text.push_str(&format!("{} {:.6}\n", plateau.position.0, summary.mean.0));
-        }
+    text.push_str("\n# mechanical-points: среднее установившихся окон площадок fit по циклам\n");
+    for point in &points {
+        text.push_str(&format!("{} {:.6}\n", point.position.0, point.mean));
     }
     text
+}
+
+/// Outcome of the check plateaus against the table.
+struct CheckErrors {
+    plateaus:         usize,
+    /// Largest |reading − coordinate| over the readable check plateaus,
+    /// with the index of its plateau.
+    worst:            Option<(f64, usize)>,
+    /// Check plateaus within the span of the fit coordinates that do not
+    /// read. The table should cover them, so they count as failed checks.
+    unread_in_travel: Vec<usize>,
+    /// Check plateaus beyond the fit span that do not read, as expected.
+    beyond_travel:    usize,
+}
+
+impl CheckErrors {
+    fn new(plan: &PlateauPlan, readings: &[Option<Micrometers>]) -> Self {
+        let fit = plan.plateaus.iter().filter(|p| p.role == Role::Fit);
+        let low = fit.clone().map(|p| p.position.0).fold(f64::INFINITY, f64::min);
+        let high = fit.map(|p| p.position.0).fold(f64::NEG_INFINITY, f64::max);
+        let mut errors = Self {
+            plateaus:         0,
+            worst:            None,
+            unread_in_travel: Vec::new(),
+            beyond_travel:    0,
+        };
+        for (index, plateau) in plan.plateaus.iter().enumerate() {
+            if plateau.role != Role::Check {
+                continue;
+            }
+            errors.plateaus += 1;
+            match readings[index] {
+                Some(reading) => {
+                    let error = (reading.0 - plateau.position.0).abs();
+                    if errors.worst.is_none_or(|(worst, _)| error > worst) {
+                        errors.worst = Some((error, index));
+                    }
+                }
+                None if (low..=high).contains(&plateau.position.0) => errors.unread_in_travel.push(index),
+                None => errors.beyond_travel += 1,
+            }
+        }
+        errors
+    }
+
+    /// Every check plateau that breaks `limit`, or why the limit cannot be
+    /// judged; empty if the checks pass.
+    fn failures(
+        &self,
+        plan: &PlateauPlan,
+        readings: &[Option<Micrometers>],
+        limit: Micrometers,
+    ) -> Vec<String> {
+        if self.worst.is_none() && self.unread_in_travel.is_empty() {
+            return vec!["нет читаемой контрольной площадки для --max-check-error".into()];
+        }
+        let mut failures = Vec::new();
+        for (index, plateau) in plan.plateaus.iter().enumerate() {
+            if plateau.role != Role::Check {
+                continue;
+            }
+            match readings[index] {
+                Some(reading) if (reading.0 - plateau.position.0).abs() > limit.0 => {
+                    failures.push(format!(
+                        "{}: ошибка {:+.6} мкм выше --max-check-error {}",
+                        plateau.describe(),
+                        reading.0 - plateau.position.0,
+                        limit.0
+                    ))
+                }
+                _ => (),
+            }
+        }
+        for &index in &self.unread_in_travel {
+            failures.push(format!(
+                "{}: вне калибровки внутри хода таблицы",
+                plan.plateaus[index].describe()
+            ));
+        }
+        failures
+    }
+}
+
+/// Mean reading of a group, None if any member does not read.
+fn group_reading(group: &[usize], readings: &[Option<Micrometers>]) -> Option<f64> {
+    let values: Option<Vec<f64>> = group.iter().map(|&index| readings[index].map(|x| x.0)).collect();
+    values.map(|values| mean(values.into_iter()))
 }
 
 fn write_report(
     mut out: impl Write,
     plan: &PlateauPlan,
     summaries: &[Summary],
+    readings: &[Option<Micrometers>],
+    checks: &CheckErrors,
     calibration: &Calibration,
 ) -> std::io::Result<()> {
-    let readings: Vec<_> = summaries.iter().map(|s| calibration.reading(s.mean)).collect();
-    for ((plateau, summary), reading) in plan.plateaus.iter().zip(summaries).zip(&readings) {
+    for ((plateau, summary), reading) in plan.plateaus.iter().zip(summaries).zip(readings) {
         write!(
             out,
-            "plateau position_um={} approach={} role={} blocks={}-{} frames={} invalid={} mean={:+.6} spread={:.6} \
-             spread_um={:.6}",
+            "plateau position_um={} approach={} cycle={} role={} blocks={}-{} frames={} invalid={} mean={:+.6} \
+             spread={:.6} spread_um={:.6}",
             plateau.position.0,
             plateau.approach.name(),
+            plateau.cycle.0,
             plateau.role.name(),
             plateau.first.0,
             plateau.last.0,
             summary.frames,
             summary.invalid,
             summary.mean.0,
-            summary.spread,
+            summary.spread(),
             // Spread over the local slope: the travel it would take to explain it.
-            summary.spread / calibration.slope(plateau.position).0.abs(),
+            summary.spread() / calibration.slope(plateau.position).0.abs(),
         )?;
         match reading {
             Some(x) => {
@@ -563,33 +733,77 @@ fn write_report(
     }
     calibration.write_summary(&mut out)?;
 
+    // Every role takes part: a point repeated over cycles shows how well the
+    // bench and the transducer return to it, whatever the table does with it.
+    let mut groups = point_groups(&plan.plateaus, |_| true);
+    groups.sort_by(|a, b| {
+        let (a, b) = (&plan.plateaus[a[0]], &plan.plateaus[b[0]]);
+        a.position
+            .0
+            .total_cmp(&b.position.0)
+            .then((a.approach == Approach::Down).cmp(&(b.approach == Approach::Down)))
+    });
+    let repeated: Vec<_> = groups.iter().filter(|group| group.len() >= 2).collect();
+    let mut worst_range: Option<f64> = None;
+    let mut unreadable_range = false;
+    for group in &repeated {
+        let plateau = &plan.plateaus[group[0]];
+        write!(
+            out,
+            "repeatability position_um={} approach={} cycles={}",
+            plateau.position.0,
+            plateau.approach.name(),
+            group.len()
+        )?;
+        match group_reading(group, readings) {
+            Some(mean_reading) => {
+                let values = group.iter().map(|&index| readings[index].unwrap().0);
+                let low = values.clone().fold(f64::INFINITY, f64::min);
+                let high = values.fold(f64::NEG_INFINITY, f64::max);
+                worst_range = Some(worst_range.unwrap_or(0.).max(high - low));
+                writeln!(out, " mean_um={mean_reading:+.6} range_um={:.6}", high - low)?;
+            }
+            None => {
+                unreadable_range = true;
+                writeln!(out, " range=OutsideCalibration")?;
+            }
+        }
+    }
+    if !repeated.is_empty() {
+        write!(out, "repeatability_summary points={}", repeated.len())?;
+        match worst_range {
+            Some(worst) if !unreadable_range => writeln!(out, " max_range_um={worst:.6}")?,
+            _ => writeln!(out, " max_range=OutsideCalibration")?,
+        }
+    }
+
     // The model does not produce a two-way difference; only the bench does.
-    let reading_at = |position: Micrometers, approach| {
-        plan.plateaus
-            .iter()
-            .position(|p| p.position == position && p.approach == approach)
-            .map(|index| readings[index])
+    // Each side is the mean over its cycles, so a cycle offset common to both
+    // passes cancels.
+    let group_at = |position: Micrometers, approach| {
+        groups.iter().find(|group| {
+            let plateau = &plan.plateaus[group[0]];
+            plateau.position == position && plateau.approach == approach
+        })
     };
-    let mut both: Vec<_> = plan
-        .plateaus
+    let both: Vec<_> = groups
         .iter()
-        .filter(|p| p.approach == Approach::Up && reading_at(p.position, Approach::Down).is_some())
+        .map(|group| &plan.plateaus[group[0]])
+        .filter(|p| p.approach == Approach::Up && group_at(p.position, Approach::Down).is_some())
         .map(|p| p.position)
         .collect();
-    both.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut worst: Option<f64> = None;
     for position in &both {
-        let up = reading_at(*position, Approach::Up).unwrap();
-        let down = reading_at(*position, Approach::Down).unwrap();
+        let up = group_reading(group_at(*position, Approach::Up).unwrap(), readings);
+        let down = group_reading(group_at(*position, Approach::Down).unwrap(), readings);
         write!(out, "approach position_um={}", position.0)?;
         match (up, down) {
             (Some(up), Some(down)) => {
-                let difference = up.0 - down.0;
+                let difference = up - down;
                 worst = Some(worst.unwrap_or(0.).max(difference.abs()));
                 writeln!(
                     out,
-                    " up_um={:+.6} down_um={:+.6} up_minus_down_um={difference:+.6}",
-                    up.0, down.0
+                    " up_um={up:+.6} down_um={down:+.6} up_minus_down_um={difference:+.6}"
                 )?;
             }
             _ => writeln!(out, " up_minus_down=OutsideCalibration")?,
@@ -601,6 +815,29 @@ fn write_report(
             Some(worst) => writeln!(out, " max_abs_up_minus_down_um={worst:.6}")?,
             None => writeln!(out, " max_abs_up_minus_down=OutsideCalibration")?,
         }
+    }
+
+    if checks.plateaus > 0 {
+        write!(out, "check_summary plateaus={}", checks.plateaus)?;
+        match checks.worst {
+            Some((error, index)) => {
+                let plateau = &plan.plateaus[index];
+                write!(
+                    out,
+                    " max_abs_error_um={error:.6} at_position_um={} at_approach={} at_cycle={}",
+                    plateau.position.0,
+                    plateau.approach.name(),
+                    plateau.cycle.0
+                )?
+            }
+            None => write!(out, " max_abs_error=OutsideCalibration")?,
+        }
+        writeln!(
+            out,
+            " unread_in_travel={} beyond_travel={}",
+            checks.unread_in_travel.len(),
+            checks.beyond_travel
+        )?;
     }
     Ok(())
 }
@@ -633,6 +870,20 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value >= 0.)
         .ok_or("--max-spread требует конечного неотрицательного числа")?;
+    let (max_check_error, rest) = match rest {
+        [option, limit, rest @ ..] if option == "--max-check-error" => {
+            if plan_path.is_none() {
+                return Err("--max-check-error проверяет таблицу и не применяется к --find-plateaus".into());
+            }
+            let limit = limit
+                .to_str()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.)
+                .ok_or("--max-check-error требует конечного неотрицательного числа мкм")?;
+            (Some(Micrometers(limit)), rest)
+        }
+        _ => (None, rest),
+    };
 
     let Some(plan_path) = plan_path else {
         let mut finder = PlateauFinder::new(max_spread);
@@ -666,8 +917,22 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
         .and_then(|mut file| file.write_all(text.as_bytes()))
         .map_err(|error| table_error(error.to_string()))?;
     let calibration = Calibration::parse(&text).map_err(table_error)?;
-    write_report(&mut *out, &plan, &summaries, &calibration)?;
+    let readings: Vec<_> = summaries.iter().map(|s| calibration.reading(s.mean)).collect();
+    let checks = CheckErrors::new(&plan, &readings);
+    write_report(&mut *out, &plan, &summaries, &readings, &checks, &calibration)?;
     out.flush()?;
+    // The table and the report stay, so a failed check can be examined.
+    if let Some(limit) = max_check_error {
+        let failures = checks.failures(&plan, &readings, limit);
+        if !failures.is_empty() {
+            return Err(format!(
+                "{}\nтаблица записана в {}",
+                failures.join("\n"),
+                table_path.display()
+            )
+            .into());
+        }
+    }
     Ok(())
 }
 
@@ -676,12 +941,19 @@ mod tests {
     use lvdt::firmware::SMOOTHING_BLOCKS;
 
     use super::{
+        Axis,
         BlockNumber,
+        CheckErrors,
         Collector,
+        Cycle,
         ElectricalValue,
+        Micrometers,
         PlateauFinder,
         PlateauPlan,
+        Summary,
         WindowSink,
+        table,
+        table_points,
     };
 
     #[test]
@@ -748,8 +1020,17 @@ mod tests {
             ("0 up 1 100 keep", "fit или check"),
             ("inf up 1 100 fit", "конечным числом"),
             ("0 up 1 100", "нужны координата"),
+            ("0 up 1 100 fit 1 extra", "нужны координата"),
+            ("0 up 1 100 fit 0", "номер цикла"),
+            ("0 up 1 100 fit -1", "номер цикла"),
             ("0 up 1 100 fit\n5 down 100 200 fit", "пересекаются"),
-            ("0 up 101 200 check\n0 up 1 100 fit", "повтор координаты 0"),
+            (
+                "0 up 101 200 check\n0 up 1 100 fit",
+                "повтор координаты 0 мкм с подходом up в цикле 1",
+            ),
+            // A line without a cycle is cycle 1.
+            ("0 up 101 200 check 1\n0 up 1 100 fit", "в цикле 1"),
+            ("0 up 101 200 fit 2\n0 up 1 100 fit 2", "в цикле 2"),
         ] {
             let error = PlateauPlan::parse(&format!("lvdt-plateaus-v1\n{body}"))
                 .err()
@@ -771,6 +1052,108 @@ mod tests {
         // One coordinate in both directions is a two-way pair, not a repeat.
         let plan = PlateauPlan::parse("lvdt-plateaus-v1\n0 down 101 200 check\n0 up 1 100 fit").unwrap();
         assert_eq!(plan.plateaus[0].first, BlockNumber(1));
+        // So is one coordinate and approach in two cycles.
+        let plan = PlateauPlan::parse("lvdt-plateaus-v1\n0 up 101 200 fit 2\n0 up 1 100 fit").unwrap();
+        assert_eq!(
+            plan.plateaus.iter().map(|p| p.cycle).collect::<Vec<_>>(),
+            [Cycle(1), Cycle(2)]
+        );
+    }
+
+    #[test]
+    fn table_averages_cycle_means_and_end_tolerance_covers_every_cycle() {
+        let plan = PlateauPlan::parse(
+            "lvdt-plateaus-v1\n\
+             -10 up 1 100 fit 1\n\
+             10 up 101 200 fit 1\n\
+             0 up 201 300 check 1\n\
+             -10 up 301 400 fit 2\n\
+             10 up 401 500 fit 2\n",
+        )
+        .unwrap();
+        let summary = |mean: f64, low: f64, high: f64| {
+            Summary {
+                mean: ElectricalValue(mean),
+                low,
+                high,
+                frames: 2,
+                invalid: 0,
+            }
+        };
+        // Cycle 2 reads −10 µm 0.25 higher. Within one cycle the windows
+        // stay 0.0625 and 0.125 from their mean, but the table point is the
+        // mean of both cycles, −0.875, and the highest window of cycle 2 is
+        // 0.25 above it.
+        let summaries = [
+            summary(-1., -1.0625, -0.9375),
+            summary(1., 1., 1.),
+            summary(0., 0., 0.),
+            summary(-0.75, -0.75, -0.625),
+            summary(1., 1., 1.),
+        ];
+        let points = table_points(&plan, &summaries);
+        let rows: Vec<_> = points
+            .iter()
+            .map(|p| (p.position.0, p.mean, p.deviation))
+            .collect();
+        assert_eq!(rows, [(-10., -0.875, 0.25), (10., 1., 0.)]);
+        assert_eq!(
+            table(Axis::SeparateRatio, &plan, &summaries),
+            "lvdt-mechanical-v1 separate-ratio end_tolerance=0.250002\n\
+             # mechanical-points: среднее установившихся окон площадок fit по циклам\n\
+             -10 -0.875000\n\
+             10 1.000000\n"
+        );
+    }
+
+    #[test]
+    fn check_errors_fail_beyond_limit_and_unread_inside_travel_only() {
+        let plan = PlateauPlan::parse(
+            "lvdt-plateaus-v1\n\
+             -10 up 1 100 fit\n\
+             10 up 101 200 fit\n\
+             0 up 201 300 check\n\
+             5 down 301 400 check\n\
+             12 up 401 500 check\n",
+        )
+        .unwrap();
+        let readings = [
+            Some(Micrometers(-10.)),
+            Some(Micrometers(10.)),
+            Some(Micrometers(0.25)),
+            Some(Micrometers(3.5)),
+            None,
+        ];
+        let checks = CheckErrors::new(&plan, &readings);
+        assert_eq!(checks.plateaus, 3);
+        assert_eq!(checks.worst, Some((1.5, 3)));
+        assert!(checks.unread_in_travel.is_empty());
+        assert_eq!(checks.beyond_travel, 1);
+        assert!(checks.failures(&plan, &readings, Micrometers(1.5)).is_empty());
+        let failures = checks.failures(&plan, &readings, Micrometers(1.));
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains("строка 5: площадка 5 мкм down цикл 1: ошибка -1.500000 мкм"),
+            "{failures:?}"
+        );
+
+        // Unread inside the fit span is a failed check whatever the limit.
+        let readings = [readings[0], readings[1], None, readings[3], None];
+        let checks = CheckErrors::new(&plan, &readings);
+        assert_eq!(checks.unread_in_travel, [2]);
+        let failures = checks.failures(&plan, &readings, Micrometers(2.));
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("вне калибровки внутри хода"), "{failures:?}");
+
+        // Only a check beyond the travel: nothing to judge the limit by.
+        let plan = PlateauPlan::parse(
+            "lvdt-plateaus-v1\n-10 up 1 100 fit\n10 up 101 200 fit\n12 up 201 300 check\n",
+        )
+        .unwrap();
+        let readings = [readings[0], readings[1], None];
+        let checks = CheckErrors::new(&plan, &readings);
+        assert_eq!(checks.beyond_travel, 1);
+        assert!(checks.failures(&plan, &readings, Micrometers(1.))[0].contains("нет читаемой"));
     }
 
     #[test]
@@ -790,7 +1173,7 @@ mod tests {
         // Outside every plateau.
         collector.frame(BlockNumber(500), Some(ElectricalValue(7.)));
         let summaries = collector.finish(2.).unwrap();
-        assert_eq!((summaries[0].mean.0, summaries[0].spread), (2., 2.));
+        assert_eq!((summaries[0].mean.0, summaries[0].spread()), (2., 2.));
         assert_eq!((summaries[0].frames, summaries[0].invalid), (2, 1));
         assert_eq!((summaries[1].mean.0, summaries[1].frames), (-2.25, 2));
     }
@@ -804,12 +1187,12 @@ mod tests {
         collector.frame(BlockNumber(330), None);
         let error = collector.finish(0.4).err().unwrap();
         assert!(
-            error.contains("строка 3: площадка -10 мкм up: разброс 0.500000 по 2 кадрам"),
+            error.contains("строка 3: площадка -10 мкм up цикл 1: разброс 0.500000 по 2 кадрам"),
             "{error}"
         );
         assert!(
             error.contains(
-                "строка 4: площадка 10 мкм up: нет валидного кадра в блоках 201–400 (кадров с отказом 1)"
+                "строка 4: площадка 10 мкм up цикл 1: нет валидного кадра в блоках 201–400 (кадров с отказом 1)"
             ),
             "{error}"
         );
@@ -822,12 +1205,15 @@ mod tests {
         collector.frame(BlockNumber(400), Some(ElectricalValue(0.)));
         let error = collector.finish(1.).err().unwrap();
         assert!(
-            error
-                .contains("строка 3: площадка -10 мкм up: разрыв записи внутри площадки, нет блоков 150–200"),
+            error.contains(
+                "строка 3: площадка -10 мкм up цикл 1: разрыв записи внутри площадки, нет блоков 150–200"
+            ),
             "{error}"
         );
         assert!(
-            error.contains("строка 4: площадка 10 мкм up: разрыв записи внутри площадки, нет блоков 201–250"),
+            error.contains(
+                "строка 4: площадка 10 мкм up цикл 1: разрыв записи внутри площадки, нет блоков 201–250"
+            ),
             "{error}"
         );
     }
