@@ -461,16 +461,48 @@ fn board_window(blocks: &[RecordedBlock], block: BlockNumber) -> Option<&[Record
 #[derive(Default)]
 struct Report {
     blocks:    usize,
+    /// Numbers of the first and the last `A` record.
+    numbers:   Option<(u32, u32)>,
     malformed: usize,
     truncated: bool,
-    dropped:   Option<DropCounter>,
+    dropped:   Option<StatusCounter>,
+    /// The second counter of `S`; firmware before it sends only the first.
+    lost_dma:  Option<StatusCounter>,
     lines:     Vec<BoardLine>,
 }
 
-struct DropCounter {
+/// One counter of the `S` records: the first and the last value, and the
+/// sum of increments modulo 2³².
+struct StatusCounter {
     first: u32,
     last:  u32,
     delta: u64,
+}
+
+impl StatusCounter {
+    fn update(counter: &mut Option<Self>, bytes: &[u8]) {
+        let count = u32::from_le_bytes(bytes.try_into().expect("a counter takes four bytes"));
+        let status = counter.get_or_insert(Self {
+            first: count,
+            last:  count,
+            delta: 0,
+        });
+        status.delta += u64::from(count.wrapping_sub(status.last));
+        status.last = count;
+    }
+
+    fn write(counter: &Option<Self>, name: &str, mut diagnostics: impl Write) -> io::Result<()> {
+        match counter {
+            Some(status) => {
+                write!(
+                    diagnostics,
+                    " {name}_first={} {name}_last={} {name}_delta={}",
+                    status.first, status.last, status.delta,
+                )
+            }
+            None => write!(diagnostics, " {name}=unreported"),
+        }
+    }
 }
 
 impl Report {
@@ -479,16 +511,16 @@ impl Report {
             Some([b'A', raw @ ..]) if raw.len() == ADC_RECORD_BYTES => {
                 output.write_all(raw)?;
                 self.blocks += 1;
+                let number = u32::from_le_bytes(raw[..4].try_into().unwrap());
+                let first = self.numbers.map_or(number, |(first, _)| first);
+                self.numbers = Some((first, number));
             }
-            Some([b'S', a, b, c, d]) => {
-                let count = u32::from_le_bytes([*a, *b, *c, *d]);
-                let status = self.dropped.get_or_insert(DropCounter {
-                    first: count,
-                    last:  count,
-                    delta: 0,
-                });
-                status.delta += u64::from(count.wrapping_sub(status.last));
-                status.last = count;
+            Some([b'S', counters @ ..]) if matches!(counters.len(), 4 | 8) => {
+                let (dropped, lost) = counters.split_at(4);
+                StatusCounter::update(&mut self.dropped, dropped);
+                if !lost.is_empty() {
+                    StatusCounter::update(&mut self.lost_dma, lost);
+                }
             }
             Some([b'M', line @ ..]) => self.lines.push(BoardLine::parse(line)),
             _ => self.malformed += 1,
@@ -496,22 +528,26 @@ impl Report {
         Ok(())
     }
 
+    /// Numbers absent between the first and the last record: blocks the
+    /// USB queue dropped and numbers reserved for DMA losses.
+    fn missing_blocks(&self) -> u64 {
+        self.numbers.map_or(0, |(first, last)| {
+            (u64::from(last) + 1).saturating_sub(u64::from(first) + self.blocks as u64)
+        })
+    }
+
     fn write(&self, mut diagnostics: impl Write) -> io::Result<()> {
         write!(
             diagnostics,
-            "usb adc_blocks={} malformed_records={} truncated_record={}",
-            self.blocks, self.malformed, self.truncated,
+            "usb adc_blocks={} malformed_records={} truncated_record={} missing_blocks={}",
+            self.blocks,
+            self.malformed,
+            self.truncated,
+            self.missing_blocks(),
         )?;
-        match &self.dropped {
-            Some(status) => {
-                writeln!(
-                    diagnostics,
-                    " dropped_adc_first={} dropped_adc_last={} dropped_adc_delta={}",
-                    status.first, status.last, status.delta,
-                )
-            }
-            None => writeln!(diagnostics, " dropped_adc=unreported"),
-        }
+        StatusCounter::write(&self.dropped, "dropped_adc", &mut diagnostics)?;
+        StatusCounter::write(&self.lost_dma, "dma_lost", &mut diagnostics)?;
+        writeln!(diagnostics)
     }
 }
 
@@ -579,6 +615,8 @@ fn decode_cobs<'a>(mut enc: &[u8], decoded: &'a mut [u8]) -> Option<&'a [u8]> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use lvdt::firmware::{
         Firmware,
         ReadoutMode,
@@ -591,7 +629,10 @@ mod tests {
     };
     use lvdt::mechanical_scale::PositionUnavailable;
     use lvdt::pga::PgaGain;
-    use lvdt::usb_cdc::stream::LINE_BYTES;
+    use lvdt::usb_cdc::stream::{
+        ADC_RECORD_BYTES,
+        LINE_BYTES,
+    };
     use lvdt::usb_cdc::{
         BlockNumber,
         format_sample,
@@ -600,6 +641,7 @@ mod tests {
     use super::{
         BoardLine,
         LineCheck,
+        Report,
     };
     use crate::adc_replay::{
         EVIDENCE,
@@ -683,6 +725,51 @@ mod tests {
         // corrupted line still differs there.
         let check = LineCheck::run(&lines, &blocks, &firmware, None);
         assert_eq!(counts(&check), [3, 1, 2, 0, 1, 1]);
+    }
+
+    #[test]
+    fn usb_summary_separates_dma_losses_from_dropped_blocks() {
+        let a = |number: u32| {
+            let mut frame = vec![b'A'];
+            frame.extend(number.to_le_bytes());
+            frame.resize(1 + ADC_RECORD_BYTES, 0);
+            frame
+        };
+        let s = |counters: &[u32]| {
+            let mut frame = vec![b'S'];
+            for counter in counters {
+                frame.extend(counter.to_le_bytes());
+            }
+            frame
+        };
+        let summary = |frames: &[Vec<u8>]| {
+            let mut report = Report::default();
+            for frame in frames {
+                report.accept(Some(frame), &mut io::sink()).unwrap();
+            }
+            let mut text = Vec::new();
+            report.write(&mut text).unwrap();
+            String::from_utf8(text).unwrap()
+        };
+        // The USB queue dropped block 3, a DMA loss reserved number 5.
+        assert_eq!(
+            summary(&[s(&[0, 0]), a(1), a(2), a(4), s(&[1, 0]), a(6), s(&[1, 1])]),
+            "usb adc_blocks=4 malformed_records=0 truncated_record=false missing_blocks=2 \
+             dropped_adc_first=0 dropped_adc_last=1 dropped_adc_delta=1 \
+             dma_lost_first=0 dma_lost_last=1 dma_lost_delta=1\n"
+        );
+        // Firmware before the DMA counter, a status of other length, and a
+        // stream without status.
+        assert_eq!(
+            summary(&[a(1), s(&[1]), a(3), vec![b'S', 1, 0]]),
+            "usb adc_blocks=2 malformed_records=1 truncated_record=false missing_blocks=1 \
+             dropped_adc_first=1 dropped_adc_last=1 dropped_adc_delta=0 dma_lost=unreported\n"
+        );
+        assert_eq!(
+            summary(&[]),
+            "usb adc_blocks=0 malformed_records=0 truncated_record=false missing_blocks=0 \
+             dropped_adc=unreported dma_lost=unreported\n"
+        );
     }
 
     #[test]

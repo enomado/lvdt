@@ -162,7 +162,8 @@ fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
     assert_eq!(fs::read(&captured_file).unwrap(), expected_adc);
     assert_eq!(
         from_file.stderr,
-        b"usb adc_blocks=198 malformed_records=2 truncated_record=true dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n\
+        b"usb adc_blocks=198 malformed_records=2 truncated_record=true missing_blocks=2 \
+          dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1 dma_lost_first=0 dma_lost_last=1 dma_lost_delta=1\n\
           board_lines matched=1 mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=1\n\
           board_agc matched=0 steps=0 mismatched=0 unmatched=0 unresolved=1\n"
     );
@@ -194,7 +195,8 @@ fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
     assert_eq!(fs::read(&captured_port).unwrap(), expected_adc);
     assert_eq!(
         from_port.stderr,
-        b"usb adc_blocks=198 malformed_records=0 truncated_record=false dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n\
+        b"usb adc_blocks=198 malformed_records=0 truncated_record=false missing_blocks=2 \
+          dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1 dma_lost_first=0 dma_lost_last=1 dma_lost_delta=1\n\
           board_lines matched=1 mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=1\n\
           board_agc matched=0 steps=0 mismatched=0 unmatched=0 unresolved=1\n"
     );

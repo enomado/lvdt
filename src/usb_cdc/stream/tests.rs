@@ -118,7 +118,8 @@ fn records_measurements_and_raw_blocks_after_offline_losses() {
     assert_eq!(wire.first(), Some(&0));
     let records = decode(&wire);
     assert_eq!(records.len(), 5);
-    assert_eq!(records[0], b"S\x01\0\0\0");
+    // One block dropped offline, one DMA loss.
+    assert_eq!(records[0], b"S\x01\0\0\0\x01\0\0\0");
     // The frame names the `A` number of the block recorded before it, the
     // last of 3..=5 after the offline block 1 and the DMA loss 2.
     assert_eq!(records[1], b"M4 0.000 0.0 0.000 0.0 block=5\r\n");
@@ -213,8 +214,8 @@ fn congestion_counts_drops_and_resumes_with_contiguous_numbers() {
     }
     packets(&mut writer, &mut wire);
     let records = decode(&wire);
-    assert_eq!(records[0], b"S\x02\0\0\0");
-    assert!(records.iter().any(|record| record == b"S\x03\0\0\0"));
+    assert_eq!(records[0], b"S\x02\0\0\0\0\0\0\0");
+    assert!(records.iter().any(|record| record == b"S\x03\0\0\0\0\0\0\0"));
     let numbers: Vec<_> = records
         .iter()
         .filter(|record| record[0] == b'A')
@@ -253,9 +254,29 @@ fn reconnect_cancels_partial_and_queued_blocks_and_keeps_fresh_blocks() {
     packets(&mut writer, &mut resumed);
     assert_eq!(resumed.first(), Some(&0));
     let resumed = decode(&resumed);
-    assert_eq!(resumed[0], b"S\x03\0\0\0");
+    assert_eq!(resumed[0], b"S\x03\0\0\0\0\0\0\0");
     assert_eq!(number(&resumed[1]), 4);
     assert_eq!(resumed.len(), 2);
+}
+
+#[test]
+fn dma_losses_reach_the_host_in_the_status_record() {
+    let link = StreamLink::new();
+    let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
+    let (mut capture, mut writer) = split(&link, &mut adc, &mut samples, None);
+    link.set_open(true);
+    let mut wire = Vec::new();
+    packets(&mut writer, &mut wire);
+    assert!(capture.record_dma(DmaEvent::Ready(&WORDS), GAINS));
+    // A transfer error stops the acquisition, so no later block wakes the
+    // writer: the loss itself does. The status follows the queued block.
+    assert!(capture.record_dma(DmaEvent::Lost(DmaLoss::TransferError), GAINS));
+    packets(&mut writer, &mut wire);
+    let records = decode(&wire);
+    assert_eq!(records.len(), 3);
+    assert_eq!(records[0], b"S\0\0\0\0\0\0\0\0");
+    assert_eq!(number(&records[1]), 1);
+    assert_eq!(records[2], b"S\0\0\0\0\x01\0\0\0");
 }
 
 #[test]

@@ -40,6 +40,7 @@ use lvdt::pga::PgaGain;
 use lvdt::sampling::{
     AdcSampleBuffer,
     DmaEvent,
+    DmaLoss,
 };
 use lvdt::usb_cdc::stream::{
     self,
@@ -141,6 +142,8 @@ enum Damage {
     Sample(u32),
     /// Channel A's PGA in the header replaced by ×16, the mixed mark kept.
     GainA(u32),
+    /// The DMA overran: the period never reached the firmware.
+    DmaLoss(u32),
 }
 
 /// The loop of `adc_dma` in src/main.rs on a model of the bench: the core
@@ -185,6 +188,18 @@ fn run_board(mechanical: Option<MechanicalScale>, stall: Range<u32>, damage: Dam
             });
             for _ in 0..PLATEAU_BLOCKS {
                 number += 1;
+                if damage == Damage::DmaLoss(number) {
+                    // The firmware drops its window, the capture reserves
+                    // the number and counts the loss for `S`.
+                    let loss = DmaEvent::Lost(DmaLoss::Overrun);
+                    let outcome = firmware.push_dma(loss, &mut pga, ReadoutMode::Separate, evidence);
+                    assert!(matches!(outcome, DmaEvent::Lost(_)));
+                    assert!(capture.record_dma(loss, (pga.0, pga.1)));
+                    if !stall.contains(&number) {
+                        drain(&mut writer, &mut board.wire);
+                    }
+                    continue;
+                }
                 let acquired = (pga.0, pga.1);
                 // The CSR writes land a quarter into the next period.
                 let (before, switch) = in_flight.take().unwrap_or((acquired, 0));
@@ -591,6 +606,18 @@ fn bench_path_from_board_stream_to_generated_scale() {
         )),
         "{check}"
     );
+    // Every block the stall hid is one the USB queue dropped; the DMA lost
+    // none.
+    assert!(
+        check.starts_with(&format!(
+            "usb adc_blocks={} malformed_records=0 truncated_record=false missing_blocks={1} \
+             dropped_adc_first=0 dropped_adc_last={1} dropped_adc_delta={1} \
+             dma_lost_first=0 dma_lost_last=0 dma_lost_delta=0\n",
+            calibrated.recording.len() / (6 + 4 * LUT_LEN),
+            calibrated.dropped.len(),
+        )),
+        "{check}"
+    );
     // The stall hides the records after some windows; the rest compare.
     let agc = check.lines().find(|line| line.starts_with("board_agc ")).unwrap();
     assert!(
@@ -697,5 +724,28 @@ fn bench_path_from_board_stream_to_generated_scale() {
         check.contains("решения AGC платы расходятся с пересчётом хоста после 1 из "),
         "{check}"
     );
+    eprintln!("{check}");
+
+    // 9. The DMA overruns once inside the first cycle while the host reads
+    // everything: the one missing number is the board's DMA loss, not the
+    // USB queue's. The board restarts its window, and its lines and AGC
+    // decisions around the loss still match.
+    let lossy = run_board(Some(scale), 0..0, Damage::DmaLoss(2000));
+    let lost = capture(&lossy, None, "lossy.adc");
+    assert!(lost.status.success(), "{lost:?}");
+    let check = text(lost.stderr);
+    assert!(
+        check.starts_with(&format!(
+            "usb adc_blocks={} malformed_records=0 truncated_record=false missing_blocks=1 \
+             dropped_adc_first=0 dropped_adc_last=0 dropped_adc_delta=0 \
+             dma_lost_first=0 dma_lost_last=1 dma_lost_delta=1\n\
+             board_lines matched={1} mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=0\n\
+             board_agc matched={1} steps=2 mismatched=0 unmatched=0 unresolved=0\n",
+            lossy.recording.len() / (6 + 4 * LUT_LEN),
+            lossy.frames.len(),
+        )),
+        "{check}"
+    );
+    assert!(text(lost.stdout).contains("unavailable reason=Gap first_missing=2000 missing=1\n"));
     eprintln!("{check}");
 }

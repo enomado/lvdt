@@ -60,6 +60,9 @@ impl Session {
 pub struct StreamLink {
     session:     AtomicU32,
     dropped_adc: AtomicU32,
+    /// DMA losses of the acquisition, one per `DmaEvent::Lost`, whether or
+    /// not a host is reading. Each reserves at least one `A` number.
+    lost_dma:    AtomicU32,
 }
 
 impl StreamLink {
@@ -67,6 +70,7 @@ impl StreamLink {
         Self {
             session:     AtomicU32::new(0),
             dropped_adc: AtomicU32::new(0),
+            lost_dma:    AtomicU32::new(0),
         }
     }
 
@@ -156,7 +160,10 @@ impl Capture<'_> {
                 // Sticky DMA flags cannot tell us the exact number missed.
                 // Reserve at least one number so replay resets its window.
                 self.number.0 = self.number.0.saturating_add(1);
-                return false;
+                self.link.lost_dma.fetch_add(1, Ordering::Relaxed);
+                // The status is new work: after a transfer error no later
+                // block would wake the writer to send it.
+                return self.link.session().is_open();
             }
             DmaEvent::Ready(words) => words,
         };
@@ -230,9 +237,17 @@ pub struct Writer<'a> {
     samples:    Consumer<'a, SampleRecord>,
     mechanical: Option<MechanicalScale>,
     session:    Session,
-    status:     Option<u32>,
+    /// Counters of the last `S`; None until the session's first.
+    status:     Option<Status>,
     record:     WireRecord,
     offset:     usize,
+}
+
+/// Payload of an `S` record: two `u32` LE counters, modulo 2³².
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Status {
+    dropped_adc: u32,
+    lost_dma:    u32,
 }
 
 impl Writer<'_> {
@@ -277,13 +292,19 @@ impl Writer<'_> {
     }
 
     fn prepare_record(&mut self) -> bool {
-        let dropped = self.link.dropped_adc.load(Ordering::Relaxed);
+        let status = Status {
+            dropped_adc: self.link.dropped_adc.load(Ordering::Relaxed),
+            lost_dma:    self.link.lost_dma.load(Ordering::Relaxed),
+        };
         if self.status.is_none_or(|last| {
-            dropped.wrapping_sub(last) >= STATUS_INTERVAL || (dropped != last && self.adc.is_empty())
+            status.dropped_adc.wrapping_sub(last.dropped_adc) >= STATUS_INTERVAL
+                || (status != last && self.adc.is_empty())
         }) {
-            self.status = Some(dropped);
-            self.record
-                .encode(false, b'S', |cobs| cobs.push(&dropped.to_le_bytes()));
+            self.status = Some(status);
+            self.record.encode(false, b'S', |cobs| {
+                cobs.push(&status.dropped_adc.to_le_bytes());
+                cobs.push(&status.lost_dma.to_le_bytes());
+            });
         } else if let Some(record) = self.samples.dequeue() {
             let frame = record.frame;
             // Priority 3: the bisection delays USB_LP by the same amount,
