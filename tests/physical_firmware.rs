@@ -615,33 +615,41 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
             eprintln!("{topology} block {block}: {acquired:?} -> {next:?}, reading {actual:?}");
         }
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
-        command.arg("adc-replay");
-        if initial.setup.mode == ReadoutMode::Midpoint {
-            command.args(["midpoint-synthetic", "--synthetic-calibration"]);
-            command.args(initial.setup.fixed.map(|gain| (3.3 / 4096. / gain).to_string()));
-            command.arg(initial.setup.phase.to_string());
-        } else {
-            command.arg("separate");
-        }
-        let mut child = command
-            .args(["--block-gains", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let sent = child.stdin.take().unwrap().write_all(&recording);
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        sent.unwrap();
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(stdout.lines().collect::<Vec<_>>(), expected_lines);
+        let stdout = replay_capture(&initial.setup, &recording);
+        let readings: Vec<_> = stdout
+            .lines()
+            .map(|line| line.split_once(" inter_period_a=").unwrap().0)
+            .collect();
+        assert_eq!(readings, expected_lines);
     }
+}
+
+fn replay_capture(setup: &ReadoutSetup, recording: &[u8]) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
+    command.arg("adc-replay");
+    if setup.mode == ReadoutMode::Midpoint {
+        command.args(["midpoint-synthetic", "--synthetic-calibration"]);
+        command.args(setup.fixed.map(|gain| (3.3 / 4096. / gain).to_string()));
+        command.arg(setup.phase.to_string());
+    } else {
+        command.arg("separate");
+    }
+    let mut child = command
+        .args(["--block-gains", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let sent = child.stdin.take().unwrap().write_all(recording);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    sent.unwrap();
+    String::from_utf8(output.stdout).unwrap()
 }
 
 // Project the original ADC codes over the entire window with analytic
@@ -677,6 +685,125 @@ fn check_adc_iq(sample: &DemodulatedSample, periods: &[AdcSampleBuffer]) -> ([[f
         }
     }
     (actual, max_error)
+}
+
+// Fit ideal sin/cos to the packed ADC codes, then measure the errors in sample
+// space. No firmware LUT, projected energy counters or quality flags are used.
+fn project_adc_energy(periods: &[AdcSampleBuffer]) -> [[f64; 2]; 2] {
+    let basis: [_; LUT_LEN] =
+        std::array::from_fn(|k| (std::f64::consts::TAU * k as f64 / LUT_LEN as f64).sin_cos());
+    let norm = LUT_LEN as f64 / 2.;
+    [0, 16].map(|shift| {
+        let mut total = 0.;
+        let mut within = 0.;
+        let mut fits = Vec::new();
+        for period in periods {
+            let adc = period.map(|word| f64::from(((word >> shift) & 0x0fff) as i32 - ADC_MID_SCALE));
+            let (i, q) = adc
+                .iter()
+                .zip(basis)
+                .fold((0., 0.), |(i, q), (x, (s, c))| (i + x * s, q + x * c));
+            let (i, q) = (i / norm, q / norm);
+            for (x, (s, c)) in adc.into_iter().zip(basis) {
+                total += x * x;
+                within += (x - (i * s + q * c)).powi(2);
+            }
+            fits.push((i, q));
+        }
+        let count = periods.len() as f64;
+        let i_avg = fits.iter().map(|(i, _)| i).sum::<f64>() / count;
+        let q_avg = fits.iter().map(|(_, q)| q).sum::<f64>() / count;
+        let between = fits
+            .iter()
+            .map(|(i, q)| (i - i_avg).powi(2) + (q - q_avg).powi(2))
+            .sum::<f64>()
+            * norm;
+        [between / total, within / total]
+    })
+}
+
+#[test]
+fn replay_splits_step_and_stationary_third_harmonic_at_comparable_residual() {
+    let step = study()
+        .drive_steps
+        .iter()
+        .find(|step| step.setup.mode == ReadoutMode::Separate && step.offset.0 == 0.)
+        .unwrap();
+    let pga = Pga::new(PgaGain::X4, PgaGain::X4);
+    let step_window: Vec<_> = (3_u32..=66)
+        .map(|block| {
+            let period = if block < 29 {
+                0
+            } else {
+                ((block - 28) as usize).min(step.periods.len() - 1)
+            };
+            adc_words(&pga, step.setup.fixed, &step.periods[period], block, 0., 0.)
+        })
+        .collect();
+    let step_energy = project_adc_energy(&step_window);
+    let third = step_energy.map(|[between, within]| {
+        let combined = between + within;
+        (combined / (1. - combined)).sqrt()
+    });
+    let harmonic = std::array::from_fn(|k| {
+        let angle = std::f64::consts::TAU * k as f64 / LUT_LEN as f64;
+        let adc = |amplitude: f64, third: f64| {
+            (f64::from(ADC_MID_SCALE) + amplitude * (angle.sin() + third * (3. * angle).sin())).round() as u16
+        };
+        pack_dual_adc(adc(500., third[0]), adc(420., third[1]))
+    });
+    let harmonic_window = [harmonic; SMOOTHING_BLOCKS as usize];
+    let harmonic_energy = project_adc_energy(&harmonic_window);
+    for ([modulation, step_residual], [variation, harmonic_residual]) in
+        step_energy.into_iter().zip(harmonic_energy)
+    {
+        assert!(
+            modulation > 0.02 && modulation > 20. * step_residual,
+            "{step_energy:?}"
+        );
+        assert!(variation < 1e-12 && (modulation + step_residual - harmonic_residual).abs() < 0.0002);
+    }
+
+    // Rails in both startup blocks expose any contribution from quarantine.
+    let mut recording = Vec::new();
+    let quarantine = [[pack_dual_adc(4095, 0); LUT_LEN]; 2];
+    for (block, period) in (1_u32..).zip(quarantine.iter().chain(&step_window).chain(&harmonic_window)) {
+        recording.extend(block.to_le_bytes());
+        recording.extend([4, 4]);
+        for word in period {
+            recording.extend(word.to_le_bytes());
+        }
+    }
+    let output = replay_capture(&step.setup, &recording);
+    let lines: Vec<_> = output.lines().collect();
+    assert_eq!(lines.len(), 2, "{output}");
+    for ((line, block), expected) in lines
+        .into_iter()
+        .zip([66, 130])
+        .zip([step_energy, harmonic_energy])
+    {
+        let prefix = format!(
+            "frame block={block} sequence={block} mode=Separate gain_a=4 gain_b=4 unavailable reason=Measurement(Input {{ channel: A, fault: ExcessDistortion }}) "
+        );
+        let fields = line.strip_prefix(&prefix).unwrap_or_else(|| panic!("{line}"));
+        let names = [
+            "inter_period_a=",
+            "in_period_residual_a=",
+            "inter_period_b=",
+            "in_period_residual_b=",
+        ];
+        let values: Vec<_> = fields.split_whitespace().collect();
+        assert_eq!(values.len(), names.len(), "{line}");
+        for ((field, name), expected) in values.into_iter().zip(names).zip(expected.into_iter().flatten()) {
+            let actual = field.strip_prefix(name).unwrap().parse::<f64>().unwrap();
+            // Quantized LUT weights shift the projection of the third harmonic.
+            assert!(
+                (actual - expected).abs() < 0.00008,
+                "{field}, ADC projection {expected:.8}"
+            );
+        }
+        println!("{line}, ADC projection {expected:.8?}");
+    }
 }
 
 #[test]

@@ -67,6 +67,7 @@ fn per_block_gains_reject_invalid_and_partial_records() {
 }
 
 fn assert_ratio(line: &str, expected_prefix: &str, expected_ratio: f32) {
+    let (line, _) = line.split_once(" inter_period_a=").unwrap();
     let reading = line
         .strip_prefix(expected_prefix)
         .unwrap_or_else(|| panic!("{line}"));
@@ -84,7 +85,8 @@ fn midpoint_sign_null_gap_lost_reference_and_truncated_block() {
     let mut bytes = Vec::new();
     record(&mut bytes, 1..=66, -200.0, 800.0);
     record(&mut bytes, 67..=130, 0.0, 800.0);
-    record(&mut bytes, 131..=140, -200.0, 800.0);
+    record(&mut bytes, 131..=135, -200.0, 800.0);
+    record(&mut bytes, 136..=140, -1200.0, 800.0);
     // The two blocks after the gap still carry the old signal.
     record(&mut bytes, 143..=144, -200.0, 800.0);
     record(&mut bytes, 145..=208, 200.0, 800.0);
@@ -120,8 +122,9 @@ fn midpoint_sign_null_gap_lost_reference_and_truncated_block() {
     );
     assert_eq!(
         lines[4],
-        "frame block=272 sequence=270 mode=Midpoint gain_a=4 gain_b=8 unavailable reason=Measurement(Input { channel: B, fault: LowFundamental })"
+        "frame block=272 sequence=270 mode=Midpoint gain_a=4 gain_b=8 unavailable reason=Measurement(Input { channel: B, fault: LowFundamental }) inter_period_a=undefined in_period_residual_a=undefined inter_period_b=undefined in_period_residual_b=undefined"
     );
+    assert!(lines[3].contains("inter_period_a=0.000000"), "{}", lines[3]);
     assert_ratio(
         lines[5],
         "frame block=336 sequence=334 mode=Midpoint gain_a=4 gain_b=8 ratio=",
@@ -156,7 +159,11 @@ fn separate_uses_recorded_gains_without_agc_and_midpoint_reports_missing_profile
     let output = replay("midpoint", ["4", "8"], &bytes[..66 * (4 + LUT_LEN * 4)]);
     assert!(output.status.success(), "{:?}", output);
     assert_eq!(
-        String::from_utf8(output.stdout).unwrap().trim_end(),
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .split_once(" inter_period_a=")
+            .unwrap()
+            .0,
         "frame block=66 sequence=66 mode=Midpoint gain_a=4 gain_b=8 unavailable reason=MidpointSetup"
     );
 }
@@ -180,11 +187,11 @@ fn separate_withholds_weak_windows_and_publishes_fresh_zero() {
         1.0 / 3.0,
     );
     assert_eq!(
-        lines[1],
+        lines[1].split_once(" inter_period_a=").unwrap().0,
         "frame block=130 sequence=130 mode=Separate gain_a=64 gain_b=64 unavailable reason=Measurement(Input { channel: A, fault: LowFundamental })"
     );
     assert_eq!(
-        lines[2],
+        lines[2].split_once(" inter_period_a=").unwrap().0,
         "frame block=194 sequence=194 mode=Separate gain_a=64 gain_b=64 unavailable reason=Measurement(LowCombinedAmplitude)"
     );
     assert_ratio(

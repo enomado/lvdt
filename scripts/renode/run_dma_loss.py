@@ -155,7 +155,8 @@ def check_replay(host, capture, missing_blocks, frames):
     output = subprocess.check_output(
         [host, "adc-replay", "separate", "--block-gains", "-"], input=capture, timeout=30,
     ).decode()
-    lines = [line.partition(" excitation=")[0] for line in output.splitlines()]
+    lines = [line.partition(" inter_period_a=")[0].partition(" excitation=")[0]
+             for line in output.splitlines()]
     gaps = [f"unavailable reason=Gap first_missing={block} missing=1" for block in missing_blocks]
     expected = [frames[0], *gaps, frames[1]]
     if lines != expected:

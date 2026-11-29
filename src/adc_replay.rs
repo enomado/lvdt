@@ -347,12 +347,27 @@ fn write_frame(mut out: impl Write, block: BlockNumber, frame: ReadoutFrame) -> 
                     }
                 }
             }?;
-            writeln!(
+            write!(
                 out,
                 " excitation={:?} sensor={:?}",
                 reading.evidence.excitation, reading.evidence.sensor
             )
         }
-        Err(reason) => writeln!(out, " unavailable reason={reason:?}"),
+        Err(reason) => write!(out, " unavailable reason={reason:?}"),
+    }?;
+    for (channel, energy) in [('a', frame.energy.a), ('b', frame.energy.b)] {
+        if let Some(energy) = energy {
+            write!(
+                out,
+                " inter_period_{channel}={:.6} in_period_residual_{channel}={:.6}",
+                energy.inter_period, energy.in_period_residual,
+            )?;
+        } else {
+            write!(
+                out,
+                " inter_period_{channel}=undefined in_period_residual_{channel}=undefined"
+            )?;
+        }
     }
+    writeln!(out)
 }

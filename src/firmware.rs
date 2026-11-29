@@ -9,6 +9,7 @@ use crate::iq::{
     Accumulator,
     DemodulatedSample,
     REFERENCE_MAGNITUDE,
+    WindowEnergy,
     channel_quality,
     demodulate_block,
 };
@@ -110,6 +111,8 @@ pub struct ReadoutFrame {
     pub window:  MeasuredWindow,
     /// Shared decision for publishing a numerical reading from this window.
     pub reading: Result<Measurement, ReadoutError>,
+    /// Energy split for the acquired ADC periods, including rejected readings.
+    pub energy:  WindowEnergy,
 }
 
 // The original Position floor was 1e6 for the sum of gain-corrected IQ
@@ -198,6 +201,7 @@ impl Firmware {
             mode: self.mode,
             window,
             reading,
+            energy: WindowEnergy::default(),
         }
     }
 
@@ -255,13 +259,15 @@ impl Firmware {
         if self.accum.count() < self.blocks_per_window {
             return None;
         }
+        let energy = self.accum.energy_fractions();
         let window = MeasuredWindow {
             sample: self.accum.drain_average(sample.sequence),
             gain_a: gains.0,
             gain_b: gains.1,
         };
         let evidence = self.evidence.take().expect("nonempty window has evidence");
-        let frame = self.measure_window(window, evidence);
+        let mut frame = self.measure_window(window, evidence);
+        frame.energy = energy;
         let changed = match (self.mode, pga.allows_automatic_gain()) {
             (ReadoutMode::Separate, true) => agc::tick(&mut self.agc, &window.sample, pga),
             (ReadoutMode::Midpoint, true) if self.midpoint.is_some() => {

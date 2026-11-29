@@ -129,6 +129,12 @@ pub const REFERENCE_MAGNITUDE_I64: i64 = {
 pub const REFERENCE_MAGNITUDE: f32 = REFERENCE_MAGNITUDE_I64 as f32;
 
 impl Iq {
+    fn magnitude_squared(self) -> i64 {
+        let i = i64::from(self.i);
+        let q = i64::from(self.q);
+        i * i + q * q
+    }
+
     pub fn magnitude(self) -> f32 {
         libm::sqrtf((self.i as f32 * self.i as f32) + (self.q as f32 * self.q as f32))
     }
@@ -146,25 +152,44 @@ impl Iq {
     }
 }
 
+/// Shares of the total midscale-centred ADC energy in one window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EnergyFractions {
+    /// Fundamental energy lost when the per-period I/Q vectors are averaged.
+    pub inter_period:       f32,
+    /// Energy that remains after fitting a fundamental to each period separately.
+    pub in_period_residual: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowEnergy {
+    /// Fractions are undefined for a zero-energy channel or an untracked window.
+    pub a: Option<EnergyFractions>,
+    pub b: Option<EnergyFractions>,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct ChannelAccumulator {
-    i:         i64,
-    q:         i64,
-    abs_sum:   i64,
-    sq_sum:    i64,
-    sat_count: u16,
-    peak_abs:  u16,
+    i:             i64,
+    q:             i64,
+    abs_sum:       i64,
+    sq_sum:        i64,
+    // A period can contribute almost 2^57, so a u64 cannot hold every u32-sized window.
+    period_mag_sq: u128,
+    sat_count:     u16,
+    peak_abs:      u16,
 }
 
 impl ChannelAccumulator {
     const fn new() -> Self {
         Self {
-            i:         0,
-            q:         0,
-            abs_sum:   0,
-            sq_sum:    0,
-            sat_count: 0,
-            peak_abs:  0,
+            i:             0,
+            q:             0,
+            abs_sum:       0,
+            sq_sum:        0,
+            period_mag_sq: 0,
+            sat_count:     0,
+            peak_abs:      0,
         }
     }
 
@@ -173,8 +198,26 @@ impl ChannelAccumulator {
         self.q += i64::from(iq.q);
         self.abs_sum += i64::from(stats.abs_sum);
         self.sq_sum += i64::from(stats.sq_sum);
+        self.period_mag_sq += iq.magnitude_squared() as u128;
         self.sat_count = self.sat_count.saturating_add(stats.sat_count);
         self.peak_abs = self.peak_abs.max(stats.peak_abs);
+    }
+
+    fn energy_fractions(&self, count: u32) -> Option<EnergyFractions> {
+        if self.sq_sum == 0 {
+            return None;
+        }
+        // The sine and cosine LUTs are orthogonal and have equal squared norm.
+        // Divide both projections by the total energy over all periods.
+        let norm = REFERENCE_MAGNITUDE * self.sq_sum as f32;
+        let period = (self.period_mag_sq as f32 / norm).min(1.0);
+        let i = self.i as f32;
+        let q = self.q as f32;
+        let coherent = ((i * i + q * q) / (norm * count as f32)).min(period);
+        Some(EnergyFractions {
+            inter_period:       period - coherent,
+            in_period_residual: 1.0 - period,
+        })
     }
 
     fn drain_average(&mut self, count: i64) -> (Iq, ChannelStats) {
@@ -231,6 +274,13 @@ impl Accumulator {
 
     pub fn count(&self) -> u32 {
         self.count
+    }
+
+    pub(crate) fn energy_fractions(&self) -> WindowEnergy {
+        WindowEnergy {
+            a: self.a.energy_fractions(self.count),
+            b: self.b.energy_fractions(self.count),
+        }
     }
 
     /// Возвращает результат окна с переданным `sequence` и очищает накопитель.
@@ -302,9 +352,7 @@ pub fn demodulate_block(samples: &[u32; LUT_LEN], sequence: u32) -> DemodulatedS
 /// одиночном блоке, и на выходе `Accumulator::drain_average` — все три
 /// метрики масштабно‑инвариантны относительно деления на N.
 pub fn channel_quality(iq: Iq, stats: ChannelStats) -> Quality {
-    let i = iq.i as i64;
-    let q = iq.q as i64;
-    let mag_sq = i * i + q * q;
+    let mag_sq = iq.magnitude_squared();
 
     let clipping = stats.sat_count > 0;
 
