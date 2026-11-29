@@ -9,7 +9,6 @@
 //! board's live frames.
 
 use std::collections::BTreeMap;
-use std::f64::consts::TAU;
 use std::fs;
 use std::io::Write;
 use std::path::{
@@ -23,18 +22,13 @@ use std::process::{
 };
 use std::time::Duration;
 
-use lvdt::agc::GainControl;
 use lvdt::firmware::{
     Firmware,
     ReadoutFrame,
     ReadoutMode,
     SMOOTHING_BLOCKS,
 };
-use lvdt::iq::pack_dual_adc;
-use lvdt::lut::{
-    ADC_MID_SCALE,
-    LUT_LEN,
-};
+use lvdt::lut::LUT_LEN;
 use lvdt::measurement::{
     DiagnosticEvidence,
     ExcitationEvidence,
@@ -61,6 +55,11 @@ use serialport::{
     SerialPort,
     TTYPort,
 };
+
+#[path = "support/board.rs"]
+mod board;
+
+use board::BoardPga;
 
 mod generated {
     use lvdt::mechanical_scale;
@@ -91,26 +90,7 @@ struct Plateau {
     role:     &'static str,
 }
 
-struct BoardPga(PgaGain, PgaGain);
-
-impl GainControl for BoardPga {
-    fn gain_a(&self) -> PgaGain {
-        self.0
-    }
-    fn gain_b(&self) -> PgaGain {
-        self.1
-    }
-    fn set_gain_a(&mut self, gain: PgaGain) {
-        self.0 = gain;
-    }
-    fn set_gain_b(&mut self, gain: PgaGain) {
-        self.1 = gain;
-    }
-}
-
-/// One DMA period of the core at `x` µm. Samples before `switch` are
-/// amplified by `before`, the rest by `after`: the period in flight while
-/// the DMA handler writes the new PGA pair.
+/// One DMA period of the core at `x` µm, see `board::period`.
 fn period(
     x: f64,
     amplitude: f64,
@@ -119,15 +99,7 @@ fn period(
     switch: usize,
 ) -> AdcSampleBuffer {
     let r = ratio(x);
-    core::array::from_fn(|k| {
-        let (a, b) = if k < switch { before } else { after };
-        let sine = (TAU * k as f64 / LUT_LEN as f64).sin();
-        let adc = |gain: PgaGain, scale: f64| {
-            let value = f64::from(ADC_MID_SCALE) + sine * amplitude * scale * f64::from(gain.as_num());
-            value.round().clamp(0., 4095.) as u16
-        };
-        pack_dual_adc(adc(a, 1. - r), adc(b, 1. + r))
-    })
+    board::period(amplitude, [1. - r, 1. + r], before, after, switch)
 }
 
 fn drain(writer: &mut Writer<'_>, wire: &mut Vec<u8>) {
