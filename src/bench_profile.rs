@@ -253,16 +253,19 @@ impl BenchProfile {
     fn write_rust(&self, out: &mut impl Write) -> std::io::Result<()> {
         let (signal, reference) = self.roles();
         writeln!(out, "// Сгенерировано командой lvdt midpoint-profile.")?;
+        // Types come through the `firmware`, `measurement` and `pga` modules
+        // imported by the including module: `crate::` in
+        // src/readout_config.rs, `lvdt::` in a host test.
         writeln!(
             out,
-            "pub fn midpoint_profile() -> Option<crate::firmware::MidpointProfile> {{"
+            "pub fn midpoint_profile() -> Option<firmware::MidpointProfile> {{"
         )?;
-        writeln!(out, "    use crate::firmware::MidpointProfile;")?;
+        writeln!(out, "    use firmware::MidpointProfile;")?;
         writeln!(
             out,
-            "    use crate::measurement::{{InputCalibration, InputChannel, MidpointInputs, MidpointNormalization, PeakVolts, PhaseCalibration, Polarity, Radians, RmsVolts, SignalLimits, VoltsPerAdcCount}};"
+            "    use measurement::{{InputCalibration, InputChannel, MidpointInputs, MidpointNormalization, PeakVolts, PhaseCalibration, Polarity, Radians, RmsVolts, SignalLimits, VoltsPerAdcCount}};"
         )?;
-        writeln!(out, "    use crate::pga::PgaGain;")?;
+        writeln!(out, "    use pga::PgaGain;")?;
         for (role, input) in [("signal", signal), ("reference", reference)] {
             writeln!(
                 out,

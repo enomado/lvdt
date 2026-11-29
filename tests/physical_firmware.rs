@@ -62,17 +62,21 @@ use lvdt::sampling::{
     DmaEvent,
 };
 
+#[path = "support/coupled.rs"]
+mod coupled;
+
+use coupled::{
+    ReadoutSetup,
+    TravelPass,
+    TravelPoint,
+    model_fixture,
+    travel_points,
+};
+
 const UNKNOWN: DiagnosticEvidence = DiagnosticEvidence {
     excitation: ExcitationEvidence::Unverified,
     sensor:     SensorIntegrity::Unverified,
 };
-
-struct ReadoutSetup {
-    mode:  ReadoutMode,
-    swap:  bool,
-    phase: f32,
-    fixed: [f64; 2],
-}
 
 struct Case {
     name:     String,
@@ -95,25 +99,6 @@ struct Study {
     cases:       Vec<Case>,
     drive_steps: Vec<DriveStep>,
     loss:        Vec<[f64; 2]>,
-}
-
-/// CSV records of `scripts/physical_firmware_study.py` with the given arguments.
-fn model_fixture(args: &[&str]) -> String {
-    let output = Command::new("python3")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .arg(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/scripts/physical_firmware_study.py"
-        ))
-        .args(args)
-        .output()
-        .expect("Python 3 coupled transient model");
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
 }
 
 fn study() -> &'static Study {
@@ -803,72 +788,6 @@ fn nominal_midpoint_profile(setup: &ReadoutSetup, signal_residual_rms_v: f64) ->
         }
     }
     measurements
-}
-
-/// History behind a travel point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TravelPass {
-    /// `travel`: periodic solution from the demagnetized state, no memory.
-    Independent,
-    /// `travel-passes`: the core moved up from −70 µm, or back down from
-    /// +70 µm, with the material state carried between positions.
-    Up,
-    Down,
-}
-
-/// One stationary position of a saturated travel sweep.
-struct TravelPoint {
-    pass:        TravelPass,
-    position_um: f64,
-    /// Part of the calibration table; the other positions only check it.
-    fit:         bool,
-    setup:       ReadoutSetup,
-    /// Independent floating projection of the same terminal samples.
-    expected:    f64,
-    /// Largest |J|/Js of any magnetic path over the period.
-    saturation:  f64,
-    samples:     Vec<[f64; 2]>,
-}
-
-/// Parses `travel` or `travel-passes` records. A `pass` record carries the
-/// direction as an extra third field; the remaining fields match `travel`.
-fn travel_points(argument: &str) -> Vec<TravelPoint> {
-    let mut points = Vec::<TravelPoint>::new();
-    for line in model_fixture(&[argument]).lines() {
-        let f: Vec<_> = line.split(',').collect();
-        let number = |k: usize| f[k].parse::<f64>().unwrap();
-        let (pass, at) = match (f[0], f.get(2).copied()) {
-            ("travel", _) => (TravelPass::Independent, 2),
-            ("pass", Some("up")) => (TravelPass::Up, 3),
-            ("pass", Some("down")) => (TravelPass::Down, 3),
-            ("sample", _) => {
-                points.last_mut().unwrap().samples.push([number(1), number(2)]);
-                continue;
-            }
-            _ => panic!("unknown travel record {line}"),
-        };
-        points.push(TravelPoint {
-            pass,
-            position_um: number(at),
-            fit: f[at + 1] == "1",
-            setup: ReadoutSetup {
-                mode:  if f[1] == "separate" {
-                    ReadoutMode::Separate
-                } else {
-                    ReadoutMode::Midpoint
-                },
-                swap:  false,
-                phase: number(at + 2) as f32,
-                fixed: [number(at + 3), number(at + 4)],
-            },
-            expected: number(at + 5),
-            saturation: number(at + 7),
-            samples: Vec::new(),
-        });
-    }
-    assert_eq!(points.len(), if argument == "travel" { 28 } else { 56 });
-    assert!(points.iter().all(|p| p.samples.len() == LUT_LEN));
-    points
 }
 
 fn travel() -> &'static [TravelPoint] {

@@ -1,6 +1,5 @@
 //! Input calibration and readout configuration for the board.
 
-use crate::firmware::MidpointProfile;
 use crate::measurement::{
     InputCalibration,
     InputChannel,
@@ -12,7 +11,17 @@ use crate::measurement::{
     SignalLimits,
     VoltsPerAdcCount,
 };
-use crate::mechanical_scale;
+use crate::{
+    firmware,
+    mechanical_scale,
+};
+// The generated `midpoint_profile` names its types through `firmware`,
+// `measurement` and `pga`; the `None` stub uses only `firmware`.
+#[allow(unused_imports)]
+use crate::{
+    measurement,
+    pga,
+};
 
 pub(crate) const SEPARATE_VOLTS_PER_COUNT: VoltsPerAdcCount = VoltsPerAdcCount(3.3 / 4096.0);
 
@@ -37,7 +46,8 @@ pub fn separate_readout() -> Readout {
 /// Generate from bench measurements with `lvdt midpoint-profile`.
 /// See docs/BENCH_PROFILE.md for the required monitor route and calibration.
 /// No independent sensor continuity source is implemented on this board.
-pub fn midpoint_profile() -> Option<MidpointProfile> {
+/// The generated function names its types through the module imports above.
+pub fn midpoint_profile() -> Option<firmware::MidpointProfile> {
     None
 }
 

@@ -1,6 +1,9 @@
 //! Board model shared by host tests: the PGA pair that the firmware's AGC
 //! drives and the DMA periods acquired through it.
 
+// Each test crate that includes this module uses a different part of it.
+#![allow(dead_code)]
+
 use std::f64::consts::TAU;
 
 use lvdt::agc::GainControl;
