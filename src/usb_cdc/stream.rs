@@ -9,9 +9,12 @@ use heapless::spsc::{
     Queue,
 };
 
-use crate::firmware::TRANSITION_BLOCKS;
-use crate::iq::DemodulatedSample;
+use crate::firmware::{
+    ReadoutFrame,
+    TRANSITION_BLOCKS,
+};
 use crate::lut::LUT_LEN;
+use crate::mechanical_scale::MechanicalScale;
 use crate::pga::PgaGain;
 use crate::sampling::{
     AdcSampleBuffer,
@@ -29,6 +32,9 @@ const STATUS_INTERVAL: u32 = 64;
 pub const ADC_RECORD_BYTES: usize = 6 + 4 * LUT_LEN;
 const MAX_PAYLOAD: usize = 1 + ADC_RECORD_BYTES;
 pub const WIRE_BYTES: usize = MAX_PAYLOAD + MAX_PAYLOAD / 254 + 2;
+/// Longest `M` line: five numeric fields and a position bounded by
+/// `mechanical_scale::MAX_TRAVEL` stay well below this.
+pub const LINE_BYTES: usize = 128;
 
 pub type AdcQueue = Queue<AdcRecord, { ADC_QUEUE_CAPACITY + 1 }>;
 pub type SampleQueue = Queue<SampleRecord, 9>;
@@ -91,9 +97,10 @@ pub struct AdcRecord {
     words:   AdcSampleBuffer,
 }
 
+/// A published frame. The writer converts it to µm, outside the DMA handler.
 pub struct SampleRecord {
     session: Session,
-    sample:  DemodulatedSample,
+    frame:   ReadoutFrame,
 }
 
 pub struct Capture<'a> {
@@ -105,10 +112,13 @@ pub struct Capture<'a> {
     congested:  bool,
 }
 
+/// `mechanical` is the board's scale; with None the `M` lines carry no
+/// position field.
 pub fn split<'a>(
     link: &'a StreamLink,
     adc: &'a mut AdcQueue,
     samples: &'a mut SampleQueue,
+    mechanical: Option<MechanicalScale>,
 ) -> (Capture<'a>, Writer<'a>) {
     let (adc_tx, adc_rx) = adc.split();
     let (sample_tx, sample_rx) = samples.split();
@@ -125,6 +135,7 @@ pub fn split<'a>(
             link,
             adc: adc_rx,
             samples: sample_rx,
+            mechanical,
             session: Session::default(),
             status: None,
             record: WireRecord::empty(),
@@ -197,20 +208,28 @@ impl Capture<'_> {
         self.transition = TRANSITION_BLOCKS;
     }
 
-    pub fn record_sample(&mut self, sample: DemodulatedSample) -> bool {
+    pub fn record_frame(&mut self, frame: &ReadoutFrame) -> bool {
         let session = self.link.session();
-        session.is_open() && self.samples.enqueue(SampleRecord { session, sample }).is_ok()
+        session.is_open()
+            && self
+                .samples
+                .enqueue(SampleRecord {
+                    session,
+                    frame: *frame,
+                })
+                .is_ok()
     }
 }
 
 pub struct Writer<'a> {
-    link:    &'a StreamLink,
-    adc:     Consumer<'a, AdcRecord>,
-    samples: Consumer<'a, SampleRecord>,
-    session: Session,
-    status:  Option<u32>,
-    record:  WireRecord,
-    offset:  usize,
+    link:       &'a StreamLink,
+    adc:        Consumer<'a, AdcRecord>,
+    samples:    Consumer<'a, SampleRecord>,
+    mechanical: Option<MechanicalScale>,
+    session:    Session,
+    status:     Option<u32>,
+    record:     WireRecord,
+    offset:     usize,
 }
 
 impl Writer<'_> {
@@ -262,9 +281,14 @@ impl Writer<'_> {
             self.status = Some(dropped);
             self.record
                 .encode(false, b'S', |cobs| cobs.push(&dropped.to_le_bytes()));
-        } else if let Some(sample) = self.samples.dequeue() {
-            let mut line = heapless::String::<64>::new();
-            format_sample(sample.sample, &mut line).expect("measurement line fits in 64 bytes");
+        } else if let Some(record) = self.samples.dequeue() {
+            let frame = record.frame;
+            // Priority 3: the bisection delays USB_LP by the same amount,
+            // bounded by `mechanical_scale::BISECTION_STEPS`.
+            let position = self.mechanical.as_ref().map(|scale| frame.position(scale));
+            let mut line = heapless::String::<LINE_BYTES>::new();
+            format_sample(frame.window.sample, position, &mut line)
+                .expect("measurement line fits LINE_BYTES");
             self.record.encode(false, b'M', |cobs| cobs.push(line.as_bytes()));
         } else if let Some(block) = self.adc.peek() {
             self.record.encode(true, b'A', |cobs| {

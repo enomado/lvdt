@@ -35,6 +35,11 @@ use crate::measurement::{
     SeparateReading,
     VoltsPerAdcCount,
 };
+use crate::mechanical_scale::{
+    MechanicalScale,
+    Micrometers,
+    PositionUnavailable,
+};
 use crate::pga::PgaGain;
 use crate::readout_config::{
     SEPARATE_VOLTS_PER_COUNT,
@@ -145,6 +150,19 @@ pub struct ReadoutFrame {
     pub reading: Result<Measurement, ReadoutError>,
     /// Energy split for the acquired ADC periods, including rejected readings.
     pub energy:  WindowEnergy,
+}
+
+impl ReadoutFrame {
+    /// Position of the published reading under the board's mechanical
+    /// scale, the same conversion as `adc-replay --mechanical`. Software
+    /// f64 bisection, a few tens of thousands of instructions on the
+    /// Cortex-M4F: call it from the frame's consumers, not the DMA handler.
+    pub fn position(&self, scale: &MechanicalScale) -> Result<Micrometers, PositionUnavailable> {
+        match self.reading {
+            Ok(measurement) => scale.locate(measurement.electrical),
+            Err(_) => Err(PositionUnavailable::NoReading),
+        }
+    }
 }
 
 // The original Position floor was 1e6 for the sum of gain-corrected IQ

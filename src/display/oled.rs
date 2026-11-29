@@ -21,6 +21,7 @@ use crate::firmware::{
     ReadoutFrame,
     ReadoutMode,
 };
+use crate::mechanical_scale::MechanicalScale;
 
 pub struct Oled<Bus> {
     panel:       Ssd1306<I2CInterface<Bus>, DisplaySize128x32, BufferedGraphicsMode<DisplaySize128x32>>,
@@ -45,8 +46,9 @@ impl<Bus: I2c> Oled<Bus> {
         frame: Option<&ReadoutFrame>,
         selected: ReadoutMode,
         mode: ScreenMode,
+        mechanical: Option<&MechanicalScale>,
     ) -> Result<(), DisplayError> {
-        let result = self.write_frame(frame, selected, mode);
+        let result = self.write_frame(frame, selected, mode, mechanical);
         // A failed transfer can leave both the controller and its RAM in an
         // unknown state. After any error, start the next attempt with init.
         self.initialized = result.is_ok();
@@ -58,6 +60,7 @@ impl<Bus: I2c> Oled<Bus> {
         frame: Option<&ReadoutFrame>,
         selected: ReadoutMode,
         mode: ScreenMode,
+        mechanical: Option<&MechanicalScale>,
     ) -> Result<(), DisplayError> {
         if !self.initialized {
             self.panel.init()?;
@@ -66,7 +69,7 @@ impl<Bus: I2c> Oled<Bus> {
 
         // Clear the entire buffer so even a partially sent frame is replaced.
         self.panel.clear_buffer();
-        render(&mut self.panel, frame, selected, mode)?;
+        render(&mut self.panel, frame, selected, mode, mechanical)?;
         self.panel.flush()
     }
 }

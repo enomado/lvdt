@@ -9,6 +9,7 @@ use std::process::{
 };
 use std::time::Duration;
 
+use lvdt::firmware::Firmware;
 use lvdt::iq::{
     DemodulatedSample,
     pack_dual_adc,
@@ -16,6 +17,12 @@ use lvdt::iq::{
 use lvdt::lut::{
     ADC_MID_SCALE,
     SINE_LUT_I16,
+};
+use lvdt::measurement::{
+    DiagnosticEvidence,
+    ExcitationEvidence,
+    MeasuredWindow,
+    SensorIntegrity,
 };
 use lvdt::pga::PgaGain;
 use lvdt::sampling::{
@@ -68,7 +75,7 @@ fn period(a: i32, b: i32) -> AdcSampleBuffer {
 fn fixture() -> (Vec<u8>, Vec<u8>) {
     let link = StreamLink::new();
     let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
-    let (mut capture, mut writer) = stream::split(&link, &mut adc, &mut samples);
+    let (mut capture, mut writer) = stream::split(&link, &mut adc, &mut samples, None);
     let mut wire = Vec::new();
     let mut expected_adc = Vec::new();
     let x2 = PgaGain::X2;
@@ -99,10 +106,21 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
         let (words, gain) = if number < 69 { (&before, x2) } else { (&after, x4) };
         assert!(capture.record_dma(DmaEvent::Ready(words), (gain, gain)));
         if number == 68 {
-            assert!(capture.record_sample(DemodulatedSample {
-                sequence: 68,
-                ..Default::default()
-            }));
+            let frame = Firmware::new(1, None).measure_window(
+                MeasuredWindow {
+                    sample: DemodulatedSample {
+                        sequence: 68,
+                        ..Default::default()
+                    },
+                    gain_a: x2,
+                    gain_b: x2,
+                },
+                DiagnosticEvidence {
+                    excitation: ExcitationEvidence::Unverified,
+                    sensor:     SensorIntegrity::Unverified,
+                },
+            );
+            assert!(capture.record_frame(&frame));
         }
         drain(&mut writer, &mut wire);
 

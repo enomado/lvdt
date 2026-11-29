@@ -17,6 +17,7 @@ use lvdt::mechanical_scale::{
     ElectricalPerMicrometer,
     ElectricalValue,
     MAX_DEGREE,
+    MAX_TRAVEL,
     MechanicalScale,
     Micrometers,
     Normalized,
@@ -301,6 +302,12 @@ impl Calibration {
                     )
                 }
                 ScaleError::NotFinite | ScaleError::Flat => numeric.into(),
+                ScaleError::TravelRange => {
+                    format!(
+                        "координаты хода с экстраполяцией выходят за ±{} мкм",
+                        MAX_TRAVEL.0
+                    )
+                }
                 ScaleError::Domain | ScaleError::ToleranceBeyondCurve => {
                     unreachable!("участок монотонности покрывает ход, допуск нулевой")
                 }

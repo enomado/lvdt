@@ -22,6 +22,7 @@ mod target {
     use lvdt::display::{
         ScreenMode,
         format_frame,
+        format_screen,
     };
     use lvdt::firmware::{
         Firmware,
@@ -42,6 +43,7 @@ mod target {
         ExcitationEvidence,
         InputCalibration,
         InputChannel,
+        MeasuredWindow,
         MidpointInputs,
         MidpointNormalization,
         PeakVolts,
@@ -53,11 +55,14 @@ mod target {
         SignalLimits,
         VoltsPerAdcCount,
     };
+    use lvdt::mechanical_scale::PositionUnavailable;
     use lvdt::pga::PgaGain;
     use lvdt::sampling::{
         ReadyBlock,
         snapshot,
     };
+    use lvdt::usb_cdc::format_sample;
+    use lvdt::usb_cdc::stream::LINE_BYTES;
     use stm32g4xx_hal as _;
 
     const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
@@ -154,6 +159,56 @@ mod target {
         block
     }
 
+    mod quintic {
+        use lvdt::mechanical_scale;
+        include!("../tests/data/mechanical_quintic.rs");
+    }
+
+    /// Conversion of Separate frames to µm with the quintic test scale, as
+    /// the display and USB writer tasks run it outside the DMA handler.
+    fn mechanical() {
+        let scale = quintic::mechanical_calibration().unwrap();
+        let mut position = Stat::default();
+        let mut line = Stat::default();
+        let mut screen = Stat::default();
+        let (mut inside, mut beyond) = (0, 0);
+        // (B−A)/(B+A) from −0.16 to +0.16; the table ends at ±0.1344.
+        for step in -16..=16 {
+            let ratio = step * 10;
+            let block = wave(1000 - ratio, 1000 + ratio, 0, false);
+            let frame = Firmware::new(1, None).measure_window(
+                MeasuredWindow {
+                    sample: demodulate_block(&block, 0),
+                    gain_a: PgaGain::X2,
+                    gain_b: PgaGain::X2,
+                },
+                EVIDENCE,
+            );
+            let (n, located) = count(|| black_box(&frame).position(black_box(&scale)));
+            position.add(n);
+            match located {
+                Ok(_) => inside += 1,
+                Err(PositionUnavailable::OutsideCalibration) => beyond += 1,
+                Err(other) => panic!("ratio {}: {:?}", ratio, other),
+            }
+            let (n, _) = count(|| {
+                let mut text = heapless::String::<LINE_BYTES>::new();
+                let position = black_box(&frame).position(black_box(&scale));
+                format_sample(frame.window.sample, Some(position), &mut text).unwrap();
+                text
+            });
+            line.add(n);
+            let (n, _) =
+                count(|| format_screen(black_box(&frame), ScreenMode::Position, Some(black_box(&scale))));
+            screen.add(n);
+        }
+        assert!(inside >= 20 && beyond >= 4);
+        hprintln!("mechanical inside={} beyond={}", inside, beyond);
+        position.print("position");
+        line.print("usb line with position");
+        screen.print("position screen");
+    }
+
     #[entry]
     fn main() -> ! {
         let mut core = cortex_m::Peripherals::take().unwrap();
@@ -172,6 +227,7 @@ mod target {
             copy.add(n);
         }
         copy.print("snapshot");
+        mechanical();
         for (name, a, b, dc, square) in [
             ("clean", 900, 1100, 0, false),
             ("null", 0, 1000, 0, false),

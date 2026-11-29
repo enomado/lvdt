@@ -30,6 +30,11 @@ use crate::measurement::{
     MeasurementError,
     MidpointResponse,
 };
+use crate::mechanical_scale::{
+    MechanicalScale,
+    Micrometers,
+    PositionUnavailable,
+};
 use crate::pga::PgaGain;
 
 #[cfg(any(target_arch = "arm", test))]
@@ -56,6 +61,7 @@ pub fn render<D>(
     frame: Option<&ReadoutFrame>,
     selected: ReadoutMode,
     mode: ScreenMode,
+    mechanical: Option<&MechanicalScale>,
 ) -> Result<(), D::Error>
 where
     D: DrawTarget<Color = BinaryColor>,
@@ -69,7 +75,7 @@ where
         .build();
 
     let (top, bot) = match frame.filter(|frame| frame.mode == selected) {
-        Some(frame) => format_frame(frame, mode),
+        Some(frame) => format_screen(frame, mode, mechanical),
         None => {
             (
                 line(match selected {
@@ -90,6 +96,46 @@ pub type Line = heapless::String<16>;
 
 fn line(text: &str) -> Line {
     Line::try_from(text).unwrap()
+}
+
+/// Screen of a frame on a board with an optional mechanical scale. With a
+/// scale the position screen shows µm, or `OUT OF RANGE` past the
+/// calibrated travel, above the electrical readout it was converted from.
+/// Frames without a reading or of another axis keep the electrical screen.
+/// The conversion is a software-float bisection; it runs only for the
+/// position screen and only in the display task.
+pub fn format_screen(
+    frame: &ReadoutFrame,
+    mode: ScreenMode,
+    mechanical: Option<&MechanicalScale>,
+) -> (Line, Line) {
+    let electrical = format_frame(frame, mode);
+    let (ScreenMode::Position, Some(scale)) = (mode, mechanical) else {
+        return electrical;
+    };
+    let top = match frame.position(scale) {
+        Ok(x) => {
+            let verified = frame.reading.is_ok_and(|measurement| measurement.is_verified());
+            position_line(if verified { '.' } else { '?' }, x)
+        }
+        Err(PositionUnavailable::OutsideCalibration) => line("OUT OF RANGE"),
+        Err(PositionUnavailable::OtherAxis | PositionUnavailable::NoReading) => return electrical,
+    };
+    (top, electrical.0)
+}
+
+fn position_line(qualification: char, x: Micrometers) -> Line {
+    // 12 columns, "X?+1234.56um": the value gets eight, with two decimals
+    // below 1 cm, one below 10 cm and none beyond.
+    let decimals = match x.0.abs() {
+        magnitude if magnitude < 9999.995 => 2,
+        magnitude if magnitude < 99999.95 => 1,
+        _ => 0,
+    };
+    let mut text = Line::new();
+    // |x| ≤ MAX_TRAVEL = 10⁷ µm takes at most 13 of the 16 characters.
+    write!(&mut text, "X{}{:>+8.*}um", qualification, decimals, x.0).unwrap();
+    text
 }
 
 /// Text and raster rendering share one formatter; midpoint never uses the
@@ -526,6 +572,96 @@ mod tests {
         assert_eq!((top.as_str(), bot.as_str()), ("POS    --  ", "LOW SUM"));
         let (top, _) = position(&demod, PgaGain::X16, PgaGain::X16);
         assert_eq!(top.as_str(), "POS?  +0.00%");
+    }
+
+    #[test]
+    fn position_line_fits_12_columns_over_the_travel() {
+        for (x, text) in [
+            (0.004, "X?   +0.00um"),
+            (-1234.567, "X?-1234.57um"),
+            (9999.994, "X?+9999.99um"),
+            (9999.996, "X?+10000.0um"),
+            (-99999.96, "X? -100000um"),
+            // MAX_TRAVEL takes one column more than the panel.
+            (1e7, "X?+10000000um"),
+        ] {
+            assert_eq!(position_line('?', Micrometers(x)).as_str(), text, "{x}");
+        }
+        for x in [0.0, -9999.994, 12345.6, -99999.94, 9_999_999.0] {
+            assert_eq!(position_line('.', Micrometers(x)).len(), 12, "{x}");
+        }
+    }
+
+    #[test]
+    fn position_screen_converts_only_readings_of_the_scale_axis() {
+        use crate::mechanical_scale::{
+            Axis,
+            ElectricalValue,
+            MechanicalScale,
+            Normalized,
+            Polynomial,
+        };
+        // e = x / 100 on ±10 µm.
+        let scale = |axis| {
+            MechanicalScale::new(
+                axis,
+                Polynomial {
+                    centre:       Micrometers(0.),
+                    half_span:    Micrometers(10.),
+                    coefficients: [0., 0.1, 0., 0., 0., 0.],
+                },
+                [Normalized(-1.5), Normalized(1.5)],
+                ElectricalValue(-0.1),
+                ElectricalValue(0.1),
+                ElectricalValue(0.),
+            )
+            .unwrap()
+        };
+        let separate = scale(Axis::SeparateRatio);
+        let period = |a: i32, b: i32| {
+            SINE_LUT_I16.map(|sine| {
+                let adc = |amplitude: i32| (ADC_MID_SCALE + i32::from(sine) * amplitude / 2000) as u16;
+                crate::iq::pack_dual_adc(adc(a), adc(b))
+            })
+        };
+        let frame = |block| {
+            crate::firmware::Firmware::new(1, None).measure_window(
+                crate::measurement::MeasuredWindow {
+                    sample: crate::iq::demodulate_block(&block, 0),
+                    gain_a: PgaGain::X2,
+                    gain_b: PgaGain::X2,
+                },
+                crate::measurement::DiagnosticEvidence {
+                    excitation: crate::measurement::ExcitationEvidence::Unverified,
+                    sensor:     crate::measurement::SensorIntegrity::Unverified,
+                },
+            )
+        };
+        // (B−A)/(B+A) = 0.05 → 5 µm, 0.2 → beyond the table.
+        let inside = frame(period(950, 1050));
+        let electrical = format_frame(&inside, ScreenMode::Position);
+        assert_eq!(electrical.0.as_str(), "POS?  +5.00%");
+        let (top, bottom) = format_screen(&inside, ScreenMode::Position, Some(&separate));
+        assert_eq!((top.as_str(), &bottom), ("X?   +5.00um", &electrical.0));
+        let beyond = frame(period(800, 1200));
+        let (top, _) = format_screen(&beyond, ScreenMode::Position, Some(&separate));
+        assert_eq!(top.as_str(), "OUT OF RANGE");
+        // Other screens, other axes, rejected windows and boards without
+        // a scale keep the electrical lines.
+        assert_eq!(
+            format_screen(&inside, ScreenMode::Status, Some(&separate)),
+            format_frame(&inside, ScreenMode::Status)
+        );
+        assert_eq!(
+            format_screen(&inside, ScreenMode::Position, Some(&scale(Axis::MidpointRatio))),
+            electrical
+        );
+        assert_eq!(format_screen(&inside, ScreenMode::Position, None), electrical);
+        let silent = frame([crate::iq::pack_dual_adc(ADC_MID_SCALE as u16, ADC_MID_SCALE as u16); LUT_LEN]);
+        assert_eq!(
+            format_screen(&silent, ScreenMode::Position, Some(&separate)),
+            format_frame(&silent, ScreenMode::Position)
+        );
     }
 
     #[test]

@@ -82,7 +82,7 @@ fn retries_initialization_after_repeated_nacks_and_failed_brightness() {
             ..BusTrace::default()
         };
         assert!(matches!(
-            oled.refresh(None, ReadoutMode::Separate, ScreenMode::Status),
+            oled.refresh(None, ReadoutMode::Separate, ScreenMode::Status, None),
             Err(DisplayError::BusWriteError)
         ));
         assert_eq!(trace.borrow().writes, [START_INIT]);
@@ -93,7 +93,7 @@ fn retries_initialization_after_repeated_nacks_and_failed_brightness() {
         ..BusTrace::default()
     };
     assert!(matches!(
-        oled.refresh(None, ReadoutMode::Separate, ScreenMode::Status),
+        oled.refresh(None, ReadoutMode::Separate, ScreenMode::Status, None),
         Err(DisplayError::BusWriteError)
     ));
     assert_eq!(trace.borrow().writes.first().unwrap(), START_INIT);
@@ -101,7 +101,7 @@ fn retries_initialization_after_repeated_nacks_and_failed_brightness() {
     assert!(trace.borrow().data.is_empty());
 
     *trace.borrow_mut() = BusTrace::default();
-    oled.refresh(None, ReadoutMode::Separate, ScreenMode::Status)
+    oled.refresh(None, ReadoutMode::Separate, ScreenMode::Status, None)
         .unwrap();
     assert_eq!(trace.borrow().writes.first().unwrap(), START_INIT);
     assert!(trace.borrow().writes.iter().any(|bytes| bytes == DIM_CONTRAST));
@@ -123,7 +123,7 @@ fn redraws_current_screen_in_full_after_partial_frame() {
             sensor:     SensorIntegrity::Unverified,
         },
     );
-    let mut refresh = |mode| oled.refresh(Some(&frame), ReadoutMode::Separate, mode);
+    let mut refresh = |mode| oled.refresh(Some(&frame), ReadoutMode::Separate, mode, None);
 
     let mut reference_frames = Vec::new();
     for (mode, top, bottom) in [

@@ -7,6 +7,11 @@ use std::process::{
 };
 
 use lvdt::agc::GainControl;
+use lvdt::display::{
+    ScreenMode,
+    format_frame,
+    format_screen,
+};
 use lvdt::firmware::{
     Firmware,
     ReadoutMode,
@@ -28,6 +33,8 @@ use lvdt::sampling::{
     AdcSampleBuffer,
     DmaEvent,
 };
+use lvdt::usb_cdc::format_sample;
+use lvdt::usb_cdc::stream::LINE_BYTES;
 
 fn adc_word(k: usize, amplitude_a: f64, amplitude_b: f64) -> u32 {
     let sine = (TAU * k as f64 / LUT_LEN as f64).sin();
@@ -717,17 +724,32 @@ fn firmware_scale_inverts_live_frames_like_adc_replay() {
             }
             let event = firmware.push_dma(DmaEvent::Ready(&block), &mut pga, ReadoutMode::Separate, evidence);
             if let DmaEvent::Ready(frame) = event {
-                let Ok(measurement) = frame.reading else {
+                // The board's USB CDC line ends in the replay's field; a
+                // rejected window, which the replay prints without one,
+                // says NoReading.
+                let position = frame.position(&scale);
+                let mut line = heapless::String::<LINE_BYTES>::new();
+                format_sample(frame.window.sample, Some(position), &mut line).unwrap();
+                let field = line.trim_end().rsplit(' ').next().unwrap().to_owned();
+                let (top, bottom) = format_screen(&frame, ScreenMode::Position, Some(&scale));
+                let Ok(_) = frame.reading else {
+                    assert_eq!(field, "position_unavailable=NoReading");
+                    assert_eq!(
+                        (top, bottom),
+                        format_frame(&frame, ScreenMode::Position),
+                        "отвергнутое окно сохраняет электрический экран"
+                    );
                     continue;
                 };
-                let position = match scale.locate(measurement.electrical) {
-                    Ok(x) => format!("position_um={:+.6}", x.0),
-                    Err(PositionUnavailable::OutsideCalibration) => {
-                        "position_unavailable=OutsideCalibration".to_owned()
-                    }
-                    Err(PositionUnavailable::OtherAxis) => unreachable!("Separate под Separate"),
-                };
-                located.push((index as u32 + 1, position));
+                // The OLED shows the same position to two decimals above
+                // the electrical readout.
+                assert_eq!(bottom, format_frame(&frame, ScreenMode::Position).0);
+                match position {
+                    Ok(x) => assert_eq!(top.as_str(), format!("X?{:>+8.2}um", x.0)),
+                    Err(PositionUnavailable::OutsideCalibration) => assert_eq!(top.as_str(), "OUT OF RANGE"),
+                    Err(other) => unreachable!("Separate под Separate: {other:?}"),
+                }
+                located.push((index as u32 + 1, field));
             }
         }
         assert_eq!(located, replay, "{tag}");

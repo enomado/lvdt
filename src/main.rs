@@ -42,6 +42,7 @@ mod app {
         ExcitationEvidence,
         SensorIntegrity,
     };
+    use lvdt::mechanical_scale::MechanicalScale;
     use lvdt::pga::{
         self,
         Pga,
@@ -138,6 +139,7 @@ mod app {
         _sampling:   Sampling,
         _dma1:       DMA1,
         display:     BoardOled,
+        mechanical:  Option<MechanicalScale>,
         firmware:    Firmware,
         pga:         Pga,
         button_pin:  ButtonPin,
@@ -174,7 +176,14 @@ mod app {
             gpioa.pa12.into_alternate(),
             &mut rcc,
         );
-        let (usb_capture, usb_tx) = stream::split(&USB_LINK, cx.local.adc_queue, cx.local.sample_queue);
+        let midpoint = readout_config::midpoint_profile();
+        let mechanical = readout_config::mechanical_calibration();
+        assert!(
+            mechanical.is_none_or(|scale| scale.applies_to(midpoint.map(|profile| profile.normalization()))),
+            "mechanical calibration axis has no readout on this board"
+        );
+        let (usb_capture, usb_tx) =
+            stream::split(&USB_LINK, cx.local.adc_queue, cx.local.sample_queue, mechanical);
         let signal = configure_signal_chain(
             cx.device.DMA1,
             cx.device.DAC1,
@@ -208,7 +217,8 @@ mod app {
                 _sampling: signal.sampling,
                 _dma1: signal.dma1,
                 display: ui.display,
-                firmware: Firmware::new(SMOOTHING_BLOCKS, readout_config::midpoint_profile()),
+                mechanical,
+                firmware: Firmware::new(SMOOTHING_BLOCKS, midpoint),
                 pga: signal.pga,
                 button_pin: ui.button_pin,
                 button_fsm: ButtonFsm::new(),
@@ -311,7 +321,8 @@ mod app {
                 if acquired_gains != next_gains {
                     cx.local.usb_capture.gain_changed();
                 }
-                wake_writer |= cx.local.usb_capture.record_sample(frame.window.sample);
+                // The writer converts the frame to µm at priority 3.
+                wake_writer |= cx.local.usb_capture.record_frame(&frame);
                 cx.shared.latest.lock(|l| *l = Some(frame));
                 if frame.window.sample.sequence & 0x3ff < SMOOTHING_BLOCKS {
                     defmt::info!(
@@ -350,7 +361,7 @@ mod app {
             .advance(in_packet, |packet| cx.shared.usb.lock(|port| port.send(packet)));
     }
 
-    #[task(priority = 1, local = [display], shared = [latest, readout_mode, screen_mode])]
+    #[task(priority = 1, local = [display, mechanical], shared = [latest, readout_mode, screen_mode])]
     async fn refresh_display(mut cx: refresh_display::Context) {
         // Give the SSD1306 time to power up while acquisition and UI run.
         Mono::delay(OLED_POWER_SETTLE_MS.millis()).await;
@@ -362,10 +373,12 @@ mod app {
             )
                 .lock(|l, g, m| (*l, *g, *m));
             // Release the shared resources before rendering or touching I²C.
+            // The position screen converts the snapshot to µm here, at the
+            // lowest priority.
             let delay_ms = if cx
                 .local
                 .display
-                .refresh(snapshot.as_ref(), selected, mode)
+                .refresh(snapshot.as_ref(), selected, mode, cx.local.mechanical.as_ref())
                 .is_ok()
             {
                 OLED_FRAME_INTERVAL_MS

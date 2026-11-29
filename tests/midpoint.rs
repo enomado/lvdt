@@ -182,7 +182,7 @@ impl DrawTarget for Screen {
 
 fn screen(frame: &ReadoutFrame, mode: ScreenMode) -> Screen {
     let mut output = Screen([false; 128 * 32]);
-    render(&mut output, Some(frame), ReadoutMode::Midpoint, mode).unwrap();
+    render(&mut output, Some(frame), ReadoutMode::Midpoint, mode, None).unwrap();
     output
 }
 
@@ -277,10 +277,18 @@ fn valid_midpoint_null_bypasses_individual_winding_quality_in_selected_readout()
         Some(&stale),
         ReadoutMode::Midpoint,
         ScreenMode::Position,
+        None,
     )
     .unwrap();
     let mut waiting = Screen([false; 128 * 32]);
-    render(&mut waiting, None, ReadoutMode::Midpoint, ScreenMode::Position).unwrap();
+    render(
+        &mut waiting,
+        None,
+        ReadoutMode::Midpoint,
+        ScreenMode::Position,
+        None,
+    )
+    .unwrap();
     assert_eq!(output, waiting);
     assert_ne!(output, screen(&frame, ScreenMode::Position));
 }

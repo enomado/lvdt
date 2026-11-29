@@ -1,10 +1,55 @@
 use std::vec::Vec;
 
 use super::*;
+use crate::firmware::Firmware;
+use crate::iq::{
+    DemodulatedSample,
+    demodulate_block,
+    pack_dual_adc,
+};
+use crate::lut::{
+    ADC_MID_SCALE,
+    SINE_LUT_I16,
+};
+use crate::measurement::{
+    DiagnosticEvidence,
+    ExcitationEvidence,
+    MeasuredWindow,
+    SensorIntegrity,
+};
+use crate::mechanical_scale;
 use crate::sampling::DmaLoss;
 
 const WORDS: AdcSampleBuffer = [0x0801_0aff; LUT_LEN];
 const GAINS: (PgaGain, PgaGain) = (PgaGain::X4, PgaGain::X8);
+
+mod quintic {
+    use crate::mechanical_scale;
+    include!("../../../tests/data/mechanical_quintic.rs");
+}
+
+/// A Separate frame of one demodulated period at ×2/×2.
+fn frame(sample: DemodulatedSample) -> ReadoutFrame {
+    Firmware::new(1, None).measure_window(
+        MeasuredWindow {
+            sample,
+            gain_a: PgaGain::X2,
+            gain_b: PgaGain::X2,
+        },
+        DiagnosticEvidence {
+            excitation: ExcitationEvidence::Unverified,
+            sensor:     SensorIntegrity::Unverified,
+        },
+    )
+}
+
+/// Sine amplitudes 900·(1 ∓ ratio) counts on A and B: (B−A)/(B+A) = ratio.
+fn separate_period(ratio: f64) -> AdcSampleBuffer {
+    SINE_LUT_I16.map(|sine| {
+        let sample = |scale: f64| (f64::from(ADC_MID_SCALE) + f64::from(sine) * 0.45 * scale).round() as u16;
+        pack_dual_adc(sample(1. - ratio), sample(1. + ratio))
+    })
+}
 
 fn packets(writer: &mut Writer<'_>, wire: &mut Vec<u8>) {
     loop {
@@ -48,7 +93,7 @@ fn number(record: &[u8]) -> u32 {
 fn records_measurements_and_raw_blocks_after_offline_losses() {
     let link = StreamLink::new();
     let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
-    let (mut capture, mut writer) = split(&link, &mut adc, &mut samples);
+    let (mut capture, mut writer) = split(&link, &mut adc, &mut samples, None);
     assert!(!capture.record_dma(DmaEvent::Ready(&WORDS), GAINS));
     assert!(!capture.record_dma(DmaEvent::Lost(DmaLoss::Overrun), GAINS));
     assert!(!capture.record_dma(DmaEvent::Idle, GAINS));
@@ -58,10 +103,10 @@ fn records_measurements_and_raw_blocks_after_offline_losses() {
     for _ in 0..3 {
         assert!(capture.record_dma(DmaEvent::Ready(&WORDS), GAINS));
     }
-    assert!(capture.record_sample(DemodulatedSample {
+    assert!(capture.record_frame(&frame(DemodulatedSample {
         sequence: 4,
         ..Default::default()
-    }));
+    })));
     let mut wire = Vec::new();
     // No space in the endpoint. The resynchronization byte must be retried.
     writer.advance(InPacket::Idle, |bytes| {
@@ -87,10 +132,61 @@ fn records_measurements_and_raw_blocks_after_offline_losses() {
 }
 
 #[test]
+fn measurement_lines_carry_the_position_of_a_calibrated_board() {
+    let scale = quintic::mechanical_calibration().unwrap();
+    let link = StreamLink::new();
+    let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
+    let (mut capture, mut writer) = split(&link, &mut adc, &mut samples, Some(scale));
+    link.set_open(true);
+    let inside = frame(demodulate_block(&separate_period(0.1), 7));
+    let beyond = frame(demodulate_block(&separate_period(0.2), 8));
+    let rejected = frame(DemodulatedSample {
+        sequence: 9,
+        ..Default::default()
+    });
+    assert!(rejected.reading.is_err());
+    let x = inside.position(&scale).unwrap();
+    // e = 0.004x − 4·10⁻⁷x³ of the table: ratio 0.1 sits near 27 µm.
+    assert!((x.0 - 27.).abs() < 1., "{x:?}");
+    for frame in [inside, beyond, rejected] {
+        assert!(capture.record_frame(&frame));
+    }
+    let mut wire = Vec::new();
+    packets(&mut writer, &mut wire);
+    let lines: Vec<_> = decode(&wire)
+        .into_iter()
+        .filter_map(|record| {
+            record
+                .strip_prefix(b"M")
+                .map(|line| std::string::String::from_utf8(line.to_vec()).unwrap())
+        })
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    fn field(line: &str) -> &str {
+        line.trim_end().rsplit(' ').next().unwrap()
+    }
+    assert_eq!(field(&lines[0]), std::format!("position_um={:+.6}", x.0));
+    assert_eq!(field(&lines[1]), "position_unavailable=OutsideCalibration");
+    assert_eq!(field(&lines[2]), "position_unavailable=NoReading");
+    // A line of the extreme travel of the scale type still fits.
+    let mut line = heapless::String::<LINE_BYTES>::new();
+    let extreme = DemodulatedSample {
+        sequence: u32::MAX,
+        ..rejected.window.sample
+    };
+    format_sample(
+        extreme,
+        Some(Ok(mechanical_scale::Micrometers(-mechanical_scale::MAX_TRAVEL.0))),
+        &mut line,
+    )
+    .unwrap();
+}
+
+#[test]
 fn congestion_counts_drops_and_resumes_with_contiguous_numbers() {
     let link = StreamLink::new();
     let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
-    let (mut capture, mut writer) = split(&link, &mut adc, &mut samples);
+    let (mut capture, mut writer) = split(&link, &mut adc, &mut samples, None);
     link.set_open(true);
     for _ in 0..ADC_QUEUE_CAPACITY {
         assert!(capture.record_dma(DmaEvent::Ready(&WORDS), GAINS));
@@ -133,7 +229,7 @@ fn congestion_counts_drops_and_resumes_with_contiguous_numbers() {
 fn reconnect_cancels_partial_and_queued_blocks_and_keeps_fresh_blocks() {
     let link = StreamLink::new();
     let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
-    let (mut capture, mut writer) = split(&link, &mut adc, &mut samples);
+    let (mut capture, mut writer) = split(&link, &mut adc, &mut samples, None);
     link.set_open(true);
     let mut wire = Vec::new();
     packets(&mut writer, &mut wire);

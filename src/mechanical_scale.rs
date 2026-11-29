@@ -10,8 +10,9 @@
 //! same position on the host and on the board.
 //!
 //! Arithmetic is in f64 on both sides. On the Cortex-M4F that is software
-//! floating point; a position costs one bisection of up to about 1100 steps
-//! of Horner's scheme, so it belongs outside the DMA handler.
+//! floating point; a position costs a bisection of `BISECTION_STEPS` steps
+//! of Horner's scheme, so it belongs outside the DMA handler: the board
+//! converts a frame in the display and USB writer tasks.
 
 use crate::firmware::ReadoutMode;
 use crate::measurement::{
@@ -31,6 +32,22 @@ pub const MAX_DEGREE: usize = 5;
 /// only has to reach measured endpoint readouts that lie off the curve by
 /// their fit residual.
 pub const EXTRAPOLATION_LIMIT: f64 = 3.;
+
+/// Halvings of the inversion bracket. The domain is at most
+/// 2·EXTRAPOLATION_LIMIT = 6 wide in u, so after 48 steps the bracket is
+/// below 6·2⁻⁴⁸ ≈ 2.1·10⁻¹⁴ and the midpoint is off the root by less than
+/// half of that. In µm that is half_span · 1.1·10⁻¹⁴: 1.1·10⁻¹⁰ µm even for
+/// a 10 mm half span, four orders below the printed 10⁻⁶ µm. The bracket
+/// stays wider than two ulps of |u| ≤ 3 (8.9·10⁻¹⁶), so every step still
+/// halves it. A fixed count bounds the software-float cost of a position,
+/// where bisecting to adjacent doubles took up to about 1100 steps near
+/// u = 0 because the bracket shrank into subnormal numbers.
+pub const BISECTION_STEPS: u32 = 48;
+
+/// Bound on |x| over the extrapolated domain, 10 m. It is far beyond any
+/// LVDT travel and keeps a printed position within 16 characters, so a
+/// USB CDC measurement line has a fixed upper length.
+pub const MAX_TRAVEL: Micrometers = Micrometers(1e7);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Micrometers(pub f64);
@@ -144,6 +161,8 @@ pub enum ScaleError {
     EndpointsBeyondCurve,
     /// The end tolerance is negative or reaches beyond the curve's range.
     ToleranceBeyondCurve,
+    /// The extrapolated domain reaches beyond ±MAX_TRAVEL.
+    TravelRange,
 }
 
 /// Rounds to six decimals like `format!("{:.6}")` followed by parsing: the
@@ -206,6 +225,9 @@ impl MechanicalScale {
         {
             return Err(ScaleError::Domain);
         }
+        if (curve.centre.0.abs() + EXTRAPOLATION_LIMIT * curve.half_span.0) > MAX_TRAVEL.0 {
+            return Err(ScaleError::TravelRange);
+        }
         // The slope keeps one sign on the domain, so the ends give the direction.
         let rise = curve.value(Normalized(1.)).0 - curve.value(Normalized(-1.)).0;
         if rise == 0. {
@@ -243,6 +265,15 @@ impl MechanicalScale {
         self.axis
     }
 
+    /// Whether some readout mode of a board with this Midpoint
+    /// normalization produces frames of this axis. A Midpoint calibration
+    /// for a board without a matching profile would never yield a position.
+    pub fn applies_to(&self, midpoint: Option<MidpointNormalization>) -> bool {
+        [ReadoutMode::Separate, ReadoutMode::Midpoint]
+            .into_iter()
+            .any(|mode| Axis::for_readout(mode, midpoint) == Some(self.axis))
+    }
+
     pub fn curve(&self) -> &Polynomial {
         &self.curve
     }
@@ -276,19 +307,13 @@ impl MechanicalScale {
             .ok_or(PositionUnavailable::OutsideCalibration)
     }
 
-    /// Unique root of e(x) = response on the monotone domain, by bisection.
-    /// A response outside `image` returns the nearest domain end; `position`
-    /// accepts only responses inside it.
+    /// Unique root of e(x) = response on the monotone domain, by
+    /// `BISECTION_STEPS` halvings. A response outside `image` returns the
+    /// nearest domain end; `position` accepts only responses inside it.
     pub fn invert(&self, response: ElectricalValue) -> Micrometers {
         let [mut below, mut above] = self.domain.map(|u| u.0);
-        // Each step halves the bracket; it stops when the midpoint rounds to
-        // an end. Near u = 0 that takes up to the exponent range, about 1100
-        // steps.
-        loop {
+        for _ in 0..BISECTION_STEPS {
             let middle = (below + above) / 2.;
-            if middle <= below || middle >= above {
-                break;
-            }
             if self.direction * (self.curve.value(Normalized(middle)).0 - response.0) < 0. {
                 below = middle;
             } else {
@@ -318,9 +343,13 @@ impl MechanicalScale {
     }
 }
 
-/// Why a valid frame has no position.
+/// Why a frame has no position. The board names the variant after
+/// `position_unavailable=` in a USB CDC measurement line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PositionUnavailable {
+    /// The window was rejected and has no electrical reading; the reason is
+    /// in the frame, see `adc-replay`.
+    NoReading,
     /// The readout lies beyond the calibrated travel.
     OutsideCalibration,
     /// The frame carries a different electrical field than the calibration,
