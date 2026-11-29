@@ -26,7 +26,7 @@ use crate::adc_replay::{
     replay,
 };
 
-pub const USAGE: &str = "Использование: lvdt adc-capture <separate|midpoint|midpoint-synthetic> [калибровка] \
+pub const USAGE: &str = "Использование: lvdt adc-capture <separate|midpoint|midpoint-synthetic> [калибровка] [--mechanical <файл-точек>] \
                          <--port <порт> --blocks <число>|--file <файл|->> <новая-запись.adc>\n\
                          Калибровка задаётся как в adc-replay. Дефис вместо файла читает stdin. \
                          Формат потока описан в docs/ADC_REPLAY.md.";

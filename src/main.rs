@@ -464,6 +464,8 @@ mod adc_capture;
 mod adc_replay;
 #[cfg(not(target_arch = "arm"))]
 mod bench_profile;
+#[cfg(not(target_arch = "arm"))]
+mod mechanical;
 
 #[cfg(not(target_arch = "arm"))]
 fn main() -> std::process::ExitCode {
@@ -479,13 +481,15 @@ fn main() -> std::process::ExitCode {
         [command, rest @ ..] if command == "adc-replay" => adc_replay::run(rest, &mut out),
         [command, rest @ ..] if command == "adc-capture" => adc_capture::run(rest, &mut out),
         [command, rest @ ..] if command == "midpoint-profile" => bench_profile::run(rest, &mut out),
+        [command, rest @ ..] if command == "mechanical-calibration" => mechanical::run(rest, &mut out),
         _ if args.is_empty() || args == ["--help"] => {
             writeln!(
                 out,
-                "{}\n\n{}\n\n{}",
+                "{}\n\n{}\n\n{}\n\n{}",
                 adc_replay::USAGE,
                 adc_capture::USAGE,
-                bench_profile::USAGE
+                bench_profile::USAGE,
+                mechanical::USAGE
             )
             .map_err(Into::into)
         }

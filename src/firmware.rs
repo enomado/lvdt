@@ -109,6 +109,10 @@ impl MidpointProfile {
         Ok(())
     }
 
+    pub fn normalization(&self) -> MidpointNormalization {
+        self.normalization
+    }
+
     fn readout(&self, window: &MeasuredWindow) -> Result<Readout, ReadoutError> {
         let a = window.gain_a.as_bits() as usize;
         let b = window.gain_b.as_bits() as usize;

@@ -147,7 +147,7 @@ def oracle(case, values, phase):
 
 def cases():
     for topology in ("separate", "midpoint"):
-        for x in (-30, -10, 0, 10, 30):
+        for x in (-30, -10, -5, 0, 5, 7, 10, 30):
             yield Case(f"{topology}_{x}", topology, x)
         yield Case(f"{topology}_drift", topology, drive_rms=.2, shift=37)
         # Second plateau for the multi-window run, after {topology}_-10.

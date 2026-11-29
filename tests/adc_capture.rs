@@ -185,4 +185,53 @@ fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
     assert!(lines[1].starts_with("frame block=134 sequence=132 mode=Separate gain_a=4 gain_b=4 ratio=-"));
     assert_eq!(lines[2], "unavailable reason=Gap first_missing=135 missing=2");
     assert!(lines[3].starts_with("frame block=202 sequence=198 mode=Separate gain_a=4 gain_b=4 ratio=-"));
+
+    let calibration = temp.0.join("mechanical.txt");
+    fs::write(
+        &calibration,
+        "lvdt-mechanical-v1 separate-ratio\n-10 -0.5\n0 0\n10 0.5\n",
+    )
+    .unwrap();
+    let captured_calibrated = temp.0.join("calibrated.adc");
+    let capture = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["adc-capture", "separate", "--mechanical"])
+        .arg(&calibration)
+        .arg("--file")
+        .arg(&wire_path)
+        .arg(&captured_calibrated)
+        .output()
+        .unwrap();
+    let calibrated = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["adc-replay", "separate", "--mechanical"])
+        .arg(&calibration)
+        .arg("--block-gains")
+        .arg(&captured_calibrated)
+        .output()
+        .unwrap();
+    assert!(capture.status.success(), "{capture:?}");
+    assert!(calibrated.status.success(), "{calibrated:?}");
+    assert_eq!(capture.stdout, calibrated.stdout);
+    assert_eq!(fs::read(&captured_calibrated).unwrap(), expected_adc);
+    let with_positions = String::from_utf8(calibrated.stdout).unwrap();
+    let positions: Vec<f64> = with_positions
+        .split_whitespace()
+        .filter_map(|field| field.strip_prefix("position_um="))
+        .map(|position| position.parse().unwrap())
+        .collect();
+    assert_eq!(positions.len(), 3, "{with_positions}");
+    for (actual, expected) in positions.into_iter().zip([20. / 3., -20. / 3., -20. / 3.]) {
+        assert!((actual - expected).abs() < 0.01, "{with_positions}");
+    }
+
+    let wrong_axis = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["adc-capture", "midpoint-synthetic", "--mechanical"])
+        .arg(&calibration)
+        .arg("--file")
+        .arg(&wire_path)
+        .arg(temp.0.join("wrong-axis.adc"))
+        .output()
+        .unwrap();
+    assert!(!wrong_axis.status.success());
+    assert!(String::from_utf8_lossy(&wrong_axis.stderr).contains("ожидается midpoint-ratio"));
+    assert!(!temp.0.join("wrong-axis.adc").exists());
 }

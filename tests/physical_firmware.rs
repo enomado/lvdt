@@ -170,7 +170,7 @@ fn study() -> &'static Study {
                 _ => panic!("unknown fixture record"),
             }
         }
-        assert_eq!(result.cases.len(), 31);
+        assert_eq!(result.cases.len(), 37);
         assert_eq!(result.loss.len(), 66 * LUT_LEN);
         for case in &result.cases {
             assert_eq!(case.samples.len(), LUT_LEN);
@@ -627,6 +627,10 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
 }
 
 fn replay_capture(setup: &ReadoutSetup, recording: &[u8]) -> String {
+    replay_stdin(&mut replay_command(setup), recording)
+}
+
+fn replay_command(setup: &ReadoutSetup) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
     command.arg("adc-replay");
     if setup.mode == ReadoutMode::Midpoint {
@@ -636,7 +640,7 @@ fn replay_capture(setup: &ReadoutSetup, recording: &[u8]) -> String {
     } else {
         command.arg("separate");
     }
-    replay_stdin(&mut command, recording)
+    command
 }
 
 fn replay_stdin(command: &mut Command, recording: &[u8]) -> String {
@@ -663,6 +667,86 @@ struct MeasurementFile(PathBuf);
 impl Drop for MeasurementFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn mechanical_calibration_preserves_displacement_on_held_out_model_positions() {
+    let path =
+        MeasurementFile(std::env::temp_dir().join(format!("lvdt-mechanical-{}.txt", std::process::id())));
+    // The model solves the loaded windings at each of these coordinates.
+    // Fit three independently placed plateaus and check three others, including the centre.
+    let coordinates = [-10, 5, 10, -5, 0, 7, 30];
+    let blocks = SMOOTHING_BLOCKS + 2;
+    for (mode, slope_sign) in [("separate", -1.), ("midpoint", 1.)] {
+        let setup = &case(&format!("{mode}_10")).setup;
+        let mut recording = Vec::new();
+        let pga = Pga::new(PgaGain::X2, PgaGain::X4);
+        for (index, position) in coordinates.into_iter().enumerate() {
+            let stimulus = case(&format!("{mode}_{position}"));
+            let period = adc_words(&pga, setup.fixed, &stimulus.samples, 0, 0., 0.);
+            // Omit a block between stationary plateaus to start a fresh window.
+            let first = 1 + index as u32 * (blocks + 1);
+            for block in first..first + blocks {
+                recording.extend(block.to_le_bytes());
+                recording.extend([2, 4]);
+                for word in period {
+                    recording.extend(word.to_le_bytes());
+                }
+            }
+        }
+        // A missing signal or reference cannot produce a displacement.
+        let first = 1 + coordinates.len() as u32 * (blocks + 1);
+        for block in first..first + blocks {
+            recording.extend(block.to_le_bytes());
+            recording.extend([2, 4]);
+            for _ in 0..LUT_LEN {
+                recording.extend(pack_dual_adc(2048, 2048).to_le_bytes());
+            }
+        }
+        let field = |line: &str, key: &str| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix(key))
+                .unwrap_or_else(|| panic!("{key} missing: {line}"))
+                .parse::<f64>()
+                .unwrap()
+        };
+        let electrical = replay_capture(setup, &recording);
+        let mut points = format!("lvdt-mechanical-v1 {mode}-ratio\n");
+        for (position, line) in coordinates
+            .into_iter()
+            .zip(electrical.lines().filter(|l| l.starts_with("frame ")))
+            .take(3)
+        {
+            points.push_str(&format!("{position} {:.6}\n", field(line, "ratio=")));
+        }
+        fs::write(&path.0, points).unwrap();
+        let fit = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+            .arg("mechanical-calibration")
+            .arg(&path.0)
+            .output()
+            .unwrap();
+        assert!(fit.status.success(), "{fit:?}");
+        let summary = String::from_utf8(fit.stdout).unwrap();
+        assert_eq!(field(&summary, "slope_per_um=").signum(), slope_sign);
+        assert!(field(&summary, "max_fit_error_um=") < 0.05, "{summary}");
+        eprint!("{mode}: {summary}");
+        let calibrated = replay_stdin(replay_command(setup).arg("--mechanical").arg(&path.0), &recording);
+        let frames: Vec<_> = calibrated.lines().filter(|l| l.starts_with("frame ")).collect();
+        assert_eq!(frames.len(), 8, "{calibrated}");
+        // The calibration endpoints came from the rounded electrical CLI output.
+        for (line, expected) in frames[..6].iter().zip(coordinates) {
+            let position = field(line, "position_um=");
+            let error = position - f64::from(expected);
+            assert!(error.abs() < 0.05, "{mode} {expected}: {line}");
+            if expected != 0 {
+                assert_eq!(position.signum(), f64::from(expected).signum());
+            }
+            eprintln!("{mode} x={expected:+} µm, error={error:+.6} µm");
+        }
+        assert!(frames[6].contains(" position_unavailable=OutsideCalibration"));
+        assert!(frames[7].contains(" unavailable reason=Measurement("));
+        assert!(!frames[7].contains("position_"));
     }
 }
 

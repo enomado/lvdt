@@ -50,8 +50,12 @@ use lvdt::sampling::{
 use lvdt::usb_cdc::MIXED_GAIN_FLAG;
 
 use crate::bench_profile;
+use crate::mechanical::{
+    Axis,
+    Calibration,
+};
 
-pub const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> [калибровка] <gain-a gain-b|--block-gains> <файл|->\n\
+pub const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> [калибровка] [--mechanical <файл-точек>] <gain-a gain-b|--block-gains> <файл|->\n\
                      Для midpoint: --profile <файл-измерений>. Формат в docs/BENCH_PROFILE.md.\n\
                      Для midpoint-synthetic: --synthetic-calibration <вольт-на-отсчёт-A> <вольт-на-отсчёт-B> <фаза-в-радианах>.\n\
                      Ступени PGA: 2, 4, 8, 16, 32, 64. Дефис читает stdin. Формат и пример в docs/ADC_REPLAY.md.";
@@ -128,8 +132,9 @@ impl GainControl for RecordedGain {
 }
 
 pub struct ReplayMode {
-    mode:    ReadoutMode,
-    profile: Option<MidpointProfile>,
+    mode:       ReadoutMode,
+    profile:    Option<MidpointProfile>,
+    mechanical: Option<Calibration>,
 }
 
 impl ReplayMode {
@@ -160,7 +165,27 @@ impl ReplayMode {
             }
             _ => return Err(format!("неизвестный режим {mode:?}\n{usage}").into()),
         };
-        Ok((Self { mode, profile }, rest))
+        let (mechanical, rest) = match rest {
+            [option, path, rest @ ..] if option == "--mechanical" => {
+                let axis = Axis::for_readout(mode, profile.as_ref().map(MidpointProfile::normalization))
+                    .ok_or("--mechanical требует электрического профиля для midpoint")?;
+                let calibration = Calibration::load(Path::new(path))?;
+                calibration.check_axis(axis)?;
+                (Some(calibration), rest)
+            }
+            [option] if option == "--mechanical" => {
+                return Err("--mechanical: укажите файл точек".into());
+            }
+            _ => (None, rest),
+        };
+        Ok((
+            Self {
+                mode,
+                profile,
+                mechanical,
+            },
+            rest,
+        ))
     }
 }
 
@@ -254,7 +279,11 @@ pub fn replay(
     mode: ReplayMode,
     gains: RecordingGains,
 ) -> io::Result<()> {
-    let ReplayMode { mode, profile } = mode;
+    let ReplayMode {
+        mode,
+        profile,
+        mechanical,
+    } = mode;
     let mut firmware = Firmware::new(SMOOTHING_BLOCKS, profile);
     let mut previous: Option<BlockNumber> = None;
     let mut has_frame = false;
@@ -304,7 +333,7 @@ pub fn replay(
             *sample = u32::from_le_bytes(word.try_into().unwrap());
         }
         if let DmaEvent::Ready(frame) = firmware.push_dma(DmaEvent::Ready(&block), &mut pga, mode, EVIDENCE) {
-            write_frame(&mut output, number, frame)?;
+            write_frame(&mut output, number, frame, mechanical.as_ref())?;
             has_frame = true;
         }
     }
@@ -330,7 +359,12 @@ fn read_record_part(
     })
 }
 
-fn write_frame(mut out: impl Write, block: BlockNumber, frame: ReadoutFrame) -> io::Result<()> {
+fn write_frame(
+    mut out: impl Write,
+    block: BlockNumber,
+    frame: ReadoutFrame,
+    mechanical: Option<&Calibration>,
+) -> io::Result<()> {
     write!(
         out,
         "frame block={} sequence={} mode={:?} gain_a={} gain_b={}",
@@ -369,10 +403,13 @@ fn write_frame(mut out: impl Write, block: BlockNumber, frame: ReadoutFrame) -> 
                 out,
                 " excitation={:?} sensor={:?}",
                 reading.evidence.excitation, reading.evidence.sensor
-            )
+            )?;
+            if let Some(calibration) = mechanical {
+                calibration.write_position(&mut out, reading.electrical)?;
+            }
         }
-        Err(reason) => write!(out, " unavailable reason={reason:?}"),
-    }?;
+        Err(reason) => write!(out, " unavailable reason={reason:?}")?,
+    }
     for (channel, energy) in [('a', frame.energy.a), ('b', frame.energy.b)] {
         if let Some(energy) = energy {
             write!(
