@@ -416,6 +416,7 @@ pub fn replay_events(
 }
 
 /// A block of a recording with the PGA pair it was acquired at.
+#[derive(Clone)]
 pub struct RecordedBlock {
     pub number: BlockNumber,
     pub gains:  (PgaGain, PgaGain),
@@ -423,22 +424,26 @@ pub struct RecordedBlock {
     pub words:  AdcSampleBuffer,
 }
 
-/// All blocks of a recording, checked like `replay_events` checks them.
-pub fn read_blocks(mut input: impl BufRead, gains: &RecordingGains) -> io::Result<Vec<RecordedBlock>> {
-    let mut blocks = Vec::new();
+/// Passes the blocks of a recording in order, checked like `replay_events`
+/// checks them. One block at a time: a bench session takes millions.
+pub fn for_each_block(
+    mut input: impl BufRead,
+    gains: &RecordingGains,
+    mut on_block: impl FnMut(RecordedBlock),
+) -> io::Result<()> {
     let mut previous = None;
     while let Some(header) = read_header(&mut input, gains, previous)? {
         let mut words = [0; lvdt::lut::LUT_LEN];
         read_words(&mut input, header.number, &mut words)?;
         previous = Some(header.number);
-        blocks.push(RecordedBlock {
+        on_block(RecordedBlock {
             number: header.number,
             gains: (header.pga.a, header.pga.b),
             mixed: header.mixed,
             words,
         });
     }
-    Ok(blocks)
+    Ok(())
 }
 
 struct RecordHeader {

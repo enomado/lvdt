@@ -1,5 +1,6 @@
 //! Запись сырых блоков из потока USB CDC.
 
+use std::collections::VecDeque;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs::File;
@@ -37,7 +38,7 @@ use crate::adc_replay::{
     RecordedBlock,
     RecordingGains,
     ReplayMode,
-    read_blocks,
+    for_each_block,
     replay,
 };
 use crate::mechanical::Calibration;
@@ -94,9 +95,13 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
     report.write(io::stderr().lock())?;
     // A damaged recording skips the check; the replay below reports it.
     file.rewind().map_err(file_error)?;
-    let check = read_blocks(BufReader::new(&mut file), &RecordingGains::PerBlock)
-        .ok()
-        .map(|blocks| LineCheck::run(&report.lines, &blocks, &mode.window_firmware(), mode.mechanical()));
+    let firmware = mode.window_firmware();
+    let mut checker = LineChecker::new(&report.lines, &firmware, mode.mechanical());
+    let check = for_each_block(BufReader::new(&mut file), &RecordingGains::PerBlock, |block| {
+        checker.push(block)
+    })
+    .ok()
+    .map(|()| checker.finish());
     file.rewind().map_err(file_error)?;
     replay(BufReader::new(file), &mut *out, mode, RecordingGains::PerBlock)?;
     out.flush()?;
@@ -342,89 +347,103 @@ impl LineCheck {
     /// The AGC decision after a window compares when the A/B fields match:
     /// then the host holds the board's window. The lockout it starts with
     /// follows from the change after the board's previous window.
+    #[cfg(test)]
     fn run(
         lines: &[BoardLine],
         blocks: &[RecordedBlock],
         firmware: &Firmware,
         calibration: Option<&Calibration>,
     ) -> Self {
-        let mut check = Self::default();
-        let mut previous: Option<PreviousWindow> = None;
-        for line in lines {
-            let state = line
-                .block
-                .zip(previous.as_ref())
-                .and_then(|(block, previous)| previous.state_before(block));
-            let other_axis = line.position.as_deref() == Some("position_unavailable=OtherAxis");
-            let recorded = line.block.and_then(|block| next_headers(blocks, block));
-            if let Some(block) = line.block {
-                let changed = blocks
-                    .binary_search_by_key(&block, |b| b.number)
-                    .ok()
-                    .zip(recorded)
-                    .filter(|_| !other_axis)
-                    .map(|(end, [.., (next, _)])| {
-                        let window = blocks[end].gains;
-                        (next.0 != window.0, next.1 != window.1)
-                    });
-                previous = Some(PreviousWindow { block, changed });
+        let mut checker = LineChecker::new(lines, firmware, calibration);
+        for block in blocks {
+            checker.push(block.clone());
+        }
+        checker.finish()
+    }
+
+    /// Checks the next line in stream order. `blocks` holds every record
+    /// of `N − 63 ..= N + 3` that the recording has; `previous` is the
+    /// line before it and becomes this one.
+    fn check_line(
+        &mut self,
+        line: &BoardLine,
+        blocks: &[RecordedBlock],
+        previous: &mut Option<PreviousWindow>,
+        firmware: &Firmware,
+        calibration: Option<&Calibration>,
+    ) {
+        let check = self;
+        let state = line
+            .block
+            .zip(previous.as_ref())
+            .and_then(|(block, previous)| previous.state_before(block));
+        let other_axis = line.position.as_deref() == Some("position_unavailable=OtherAxis");
+        let recorded = line.block.and_then(|block| next_headers(blocks, block));
+        if let Some(block) = line.block {
+            let changed = blocks
+                .binary_search_by_key(&block, |b| b.number)
+                .ok()
+                .zip(recorded)
+                .filter(|_| !other_axis)
+                .map(|(end, [.., (next, _)])| {
+                    let window = blocks[end].gains;
+                    (next.0 != window.0, next.1 != window.1)
+                });
+            *previous = Some(PreviousWindow { block, changed });
+        }
+        let Some((sequence, block, window)) = line
+            .sequence
+            .zip(line.block)
+            .and_then(|(sequence, block)| Some((sequence, block, board_window(blocks, block)?)))
+        else {
+            check.unmatched += 1;
+            check.agc.unmatched += 1;
+            return;
+        };
+        let last = window.last().expect("a window holds SMOOTHING_BLOCKS records");
+        let frame = firmware.measure_blocks(window.iter().map(|b| &b.words), sequence, last.gains, EVIDENCE);
+        let position = match (line.position.as_deref(), calibration) {
+            (None, _) => {
+                check.without_position += 1;
+                None
             }
-            let Some((sequence, block, window)) = line
-                .sequence
-                .zip(line.block)
-                .and_then(|(sequence, block)| Some((sequence, block, board_window(blocks, block)?)))
-            else {
-                check.unmatched += 1;
-                check.agc.unmatched += 1;
-                continue;
-            };
-            let last = window.last().expect("a window holds SMOOTHING_BLOCKS records");
-            let frame =
-                firmware.measure_blocks(window.iter().map(|b| &b.words), sequence, last.gains, EVIDENCE);
-            let position = match (line.position.as_deref(), calibration) {
-                (None, _) => {
-                    check.without_position += 1;
-                    None
-                }
-                (Some("position_unavailable=OtherAxis"), _) => {
-                    check.other_axis += 1;
-                    None
-                }
-                (Some(_), Some(calibration)) => {
-                    check.positions += 1;
-                    Some(calibration.position(&frame))
-                }
-                (Some(_), None) => None,
-            };
-            let board = if position.is_some() {
-                line.text.as_str()
-            } else {
-                line.electrical()
-            };
-            let mut host = heapless::String::<LINE_BYTES>::new();
-            format_sample(frame.window.sample, block, position, &mut host)
-                .expect("measurement line fits LINE_BYTES");
-            let host = host.trim_end();
-            let electrical = host
-                .split_once(" position_")
-                .map_or(host, |(electrical, _)| electrical);
-            if electrical == line.electrical() && !other_axis {
-                check.agc.compare(firmware, &frame, block, state, recorded);
-            } else {
-                check.agc.unmatched += 1;
+            (Some("position_unavailable=OtherAxis"), _) => {
+                check.other_axis += 1;
+                None
             }
-            if host == board {
-                check.matched += 1;
-            } else {
-                check.mismatched += 1;
-                if check.examples.len() < MISMATCH_EXAMPLES {
-                    check
-                        .examples
-                        .push(format!("line_mismatch board=\"{board}\" host=\"{host}\""));
-                }
+            (Some(_), Some(calibration)) => {
+                check.positions += 1;
+                Some(calibration.position(&frame))
+            }
+            (Some(_), None) => None,
+        };
+        let board = if position.is_some() {
+            line.text.as_str()
+        } else {
+            line.electrical()
+        };
+        let mut host = heapless::String::<LINE_BYTES>::new();
+        format_sample(frame.window.sample, block, position, &mut host)
+            .expect("measurement line fits LINE_BYTES");
+        let host = host.trim_end();
+        let electrical = host
+            .split_once(" position_")
+            .map_or(host, |(electrical, _)| electrical);
+        if electrical == line.electrical() && !other_axis {
+            check.agc.compare(firmware, &frame, block, state, recorded);
+        } else {
+            check.agc.unmatched += 1;
+        }
+        if host == board {
+            check.matched += 1;
+        } else {
+            check.mismatched += 1;
+            if check.examples.len() < MISMATCH_EXAMPLES {
+                check
+                    .examples
+                    .push(format!("line_mismatch board=\"{board}\" host=\"{host}\""));
             }
         }
-        check
     }
 
     fn write(&self, mut diagnostics: impl Write) -> io::Result<()> {
@@ -442,6 +461,82 @@ impl LineCheck {
             writeln!(diagnostics, "{example}")?;
         }
         self.agc.write(diagnostics)
+    }
+}
+
+/// Records a line needs: its window and the three after it.
+const CHECK_SPAN: usize = SMOOTHING_BLOCKS as usize + 3;
+
+/// `LineCheck` in one pass over the recording. It holds the last
+/// `CHECK_SPAN` records and checks a line `block=N` as soon as no record
+/// of `N − 63 ..= N + 3` can still arrive. Lines go in stream order, which
+/// is the board's window order.
+struct LineChecker<'a> {
+    lines:       &'a [BoardLine],
+    next:        usize,
+    blocks:      VecDeque<RecordedBlock>,
+    /// Most records held at once.
+    held:        usize,
+    previous:    Option<PreviousWindow>,
+    check:       LineCheck,
+    firmware:    &'a Firmware,
+    calibration: Option<&'a Calibration>,
+}
+
+impl<'a> LineChecker<'a> {
+    fn new(lines: &'a [BoardLine], firmware: &'a Firmware, calibration: Option<&'a Calibration>) -> Self {
+        Self {
+            lines,
+            next: 0,
+            blocks: VecDeque::with_capacity(CHECK_SPAN),
+            held: 0,
+            previous: None,
+            check: LineCheck::default(),
+            firmware,
+            calibration,
+        }
+    }
+
+    /// Takes the next record; numbers increase strictly.
+    fn push(&mut self, block: RecordedBlock) {
+        let number = block.number.0;
+        // Lines whose last record precedes this one have all they can get.
+        self.check_lines(|end| end < number);
+        if self.blocks.len() == CHECK_SPAN {
+            // The lines left end at `number − 3` or later, so their
+            // windows start at `number − 66` or later: the dropped record
+            // is older than the 66 records held after it.
+            self.blocks.pop_front();
+        }
+        self.blocks.push_back(block);
+        self.held = self.held.max(self.blocks.len());
+        self.check_lines(|end| end <= number);
+    }
+
+    fn finish(mut self) -> LineCheck {
+        self.check_lines(|_| true);
+        self.check
+    }
+
+    /// Checks lines in order while the last record they need, `N + 3`,
+    /// satisfies `complete`. A line without `block=` needs none.
+    fn check_lines(&mut self, complete: impl Fn(u32) -> bool) {
+        while let Some(line) = self.lines.get(self.next) {
+            if line
+                .block
+                .is_some_and(|block| !complete(block.0.saturating_add(3)))
+            {
+                break;
+            }
+            self.check.check_line(
+                line,
+                self.blocks.make_contiguous(),
+                &mut self.previous,
+                self.firmware,
+                self.calibration,
+            );
+            self.next += 1;
+        }
     }
 }
 
@@ -640,7 +735,9 @@ mod tests {
 
     use super::{
         BoardLine,
+        CHECK_SPAN,
         LineCheck,
+        LineChecker,
         Report,
     };
     use crate::adc_replay::{
@@ -769,6 +866,62 @@ mod tests {
             summary(&[]),
             "usb adc_blocks=0 malformed_records=0 truncated_record=false missing_blocks=0 \
              dropped_adc=unreported dma_lost=unreported\n"
+        );
+    }
+
+    #[test]
+    fn long_recording_checks_lines_with_a_bounded_buffer() {
+        // Inputs at a quarter and a half of the reference: the AGC holds.
+        let words = SINE_LUT_I16.map(|sine| {
+            let sample = |divisor| (i32::from(ADC_MID_SCALE) + i32::from(sine) / divisor) as u16;
+            pack_dual_adc(sample(4), sample(2))
+        });
+        let gains = (PgaGain::X2, PgaGain::X2);
+        let firmware = Firmware::new(SMOOTHING_BLOCKS, None);
+        let frame = firmware.measure_blocks(std::iter::repeat_n(&words, 64), 0, gains, EVIDENCE);
+        // A line at the end of every window. The recording lost 4995..=5005:
+        // the records after window 4931..=4994 and part of the next window.
+        let ends: Vec<u32> = (66..=9997).step_by(64).collect();
+        let lines: Vec<BoardLine> = ends
+            .iter()
+            .map(|&end| {
+                let mut sample = frame.window.sample;
+                sample.sequence = end;
+                let mut text = heapless::String::<LINE_BYTES>::new();
+                format_sample(sample, BlockNumber(end), None, &mut text).unwrap();
+                BoardLine::parse(text.as_bytes())
+            })
+            .collect();
+        let lost = 4995..=5005;
+        let mut checker = LineChecker::new(&lines, &firmware, None);
+        for number in (1..=10_000).filter(|number| !lost.contains(number)) {
+            checker.push(RecordedBlock {
+                number: BlockNumber(number),
+                gains,
+                mixed: false,
+                words,
+            });
+        }
+        assert_eq!(checker.held, CHECK_SPAN);
+        let check = checker.finish();
+        let whole = |end: u32| !(end - 63..=end).any(|n| lost.contains(&n));
+        let followed = |end: u32| !(end + 1..=end + 3).any(|n| lost.contains(&n));
+        let matched = ends.iter().filter(|&&end| whole(end)).count();
+        let compared = ends.iter().filter(|&&end| whole(end) && followed(end)).count();
+        assert!(matched < ends.len() && compared < matched, "{matched} {compared}");
+        assert_eq!(
+            [check.matched, check.mismatched, check.unmatched],
+            [matched, 0, ends.len() - matched]
+        );
+        assert_eq!(
+            [
+                check.agc.matched,
+                check.agc.steps,
+                check.agc.mismatched,
+                check.agc.unmatched,
+                check.agc.unresolved
+            ],
+            [compared, 0, 0, ends.len() - compared, 0]
         );
     }
 
