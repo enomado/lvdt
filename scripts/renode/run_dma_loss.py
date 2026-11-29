@@ -123,7 +123,7 @@ def decode_frame_dumps(dumps):
     return frames
 
 
-def capture_adc(blocks, first_missing, last_block):
+def capture_adc(blocks, missing_blocks, last_block):
     capture = bytearray()
     numbers = []
     for record in blocks:
@@ -134,28 +134,29 @@ def capture_adc(blocks, first_missing, last_block):
             raise SystemExit(f"Блок {number}: ожидалось 128 слов ADC")
         numbers.append(number)
         capture.extend(struct.pack("<IBB", number, int(a), int(b)) + words)
-    expected = [number for number in range(1, last_block + 1) if number != first_missing]
+    expected = [number for number in range(1, last_block + 1) if number not in missing_blocks]
     if numbers != expected:
-        raise SystemExit(f"Ожидались блоки 1–{last_block} с пропуском {first_missing}, получены {numbers}")
+        raise SystemExit(f"Ожидались блоки 1–{last_block} с пропусками {missing_blocks}, получены {numbers}")
     return bytes(capture)
 
 
-def check_replay(host, capture, first_missing, frames):
+def check_replay(host, capture, missing_blocks, frames):
     output = subprocess.check_output(
         [host, "adc-replay", "separate", "--block-gains", "-"], input=capture, timeout=30,
     ).decode()
     lines = [line.partition(" excitation=")[0] for line in output.splitlines()]
-    gap = f"unavailable reason=Gap first_missing={first_missing} missing=1"
-    expected = [frames[0], gap, frames[1]]
+    gaps = [f"unavailable reason=Gap first_missing={block} missing=1" for block in missing_blocks]
+    expected = [frames[0], *gaps, frames[1]]
     if lines != expected:
         raise SystemExit("adc-replay разошёлся с latest штатного ELF\n"
                          + "\n".join(expected) + "\nФактический вывод\n" + output)
-    return gap
+    return "; ".join(gaps)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--capture", type=Path, help="сохранить проверенный захват в формате --block-gains")
+    parser.add_argument("--capture", type=Path,
+                        help="сохранить захват с двумя потерями в формате --block-gains")
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     root = here.parents[1]
@@ -194,15 +195,17 @@ def main():
     passed = records(dma_pass)
     lap_dumps = records("LVDT DMA LAP FRAME ")
     dumps = records("LVDT PGA FRAME ")
-    replay_dumps = records("LVDT PGA REPLAY FRAME ")
-    adc_prefix = "LVDT ADC BLOCK "
+    replay_scenarios = (
+        ("LVDT PGA REPLAY", (67,), 133),
+        ("LVDT PGA REPEAT", (67, 69), 135),
+    )
+    replay_dumps = [records(label + " FRAME ") for label, _, _ in replay_scenarios]
     if (result.returncode or len(passed) != 1 or len(lap_dumps) != 1
-            or len(dumps) != 2 or len(replay_dumps) != 2
+            or len(dumps) != 2 or any(len(group) != 2 for group in replay_dumps)
             or any("LVDT DMA LOSS FAIL" in line for line in lines)):
-        print("\n".join(line for line in lines if not line.startswith(adc_prefix)))
+        print("\n".join(line for line in lines if " ADC BLOCK " not in line))
         raise SystemExit("Сценарий ADC/DMA в Renode не прошёл")
-    replay_frames = decode_frame_dumps(replay_dumps)
-    frames = decode_frame_dumps(lap_dumps + dumps) + replay_frames
+    frames = decode_frame_dumps(lap_dumps + dumps + [dump for group in replay_dumps for dump in group])
     check_frames = f"frames = {frames!r}\nexpected_samples = {{}}\n" + GDB_FRAMES
     checked = subprocess.check_output([
         *debugger, "-ex", "set language rust",
@@ -212,13 +215,15 @@ def main():
     print(f"LVDT DMA LAP PASS ({checked[0]})")
     print(f"LVDT PGA PASS ({checked[1]} -> {checked[2]})")
 
-    first_missing = replay_frames[0][0] + 1
-    capture = capture_adc(records(adc_prefix), first_missing, replay_frames[-1][0])
     host = build_lvdt(root, "host-tuple")
-    gap = check_replay(host, capture, first_missing, checked[3:])
-    if args.capture is not None:
-        args.capture.write_bytes(capture)
-    print(f"LVDT PGA REPLAY PASS ({gap}; {checked[-1]})")
+    for index, (label, missing_blocks, last_block) in enumerate(replay_scenarios):
+        capture = capture_adc(records(label + " ADC BLOCK "), missing_blocks, last_block)
+        start = 3 + 2 * index  # Перед сценариями захвата декодированы кадр LAP и два PGA.
+        replay_frames = checked[start:start + 2]
+        gaps = check_replay(host, capture, missing_blocks, replay_frames)
+        if args.capture is not None and len(missing_blocks) == 2:
+            args.capture.write_bytes(capture)
+        print(f"{label} PASS ({gaps}; {replay_frames[-1]})")
 
 
 if __name__ == "__main__":

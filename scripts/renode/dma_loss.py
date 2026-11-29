@@ -285,7 +285,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
             no_frame("окно после полного оборота, блок {}".format(k + 1))
     record_frame("LVDT DMA LAP FRAME", recovered + 3, recovered, fresh_i, (2, 2), 0.25)
 
-    def run_pga_scenario(lose_transition):
+    def run_pga_scenario(label, lost_blocks=()):
         monitor.Parse("machine Reset")
         pga_ring = boot_for_manual_irq()
         no_frame("перед сценарием PGA")
@@ -302,14 +302,14 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
             else:
                 require(bus.ReadDoubleWord(DMA1_ISR) == TC and flag == TC,
                         "ожидалась сохранённая вторая половина")
-            if lose_transition:
+            if lost_blocks:
                 # Снимок кольца и CSR сделан до IRQ, который может изменить PGA.
                 a, b = pga_gains(read_csrs())
                 address = pga_ring + (4 * BLOCK_LEN if flag == TC else 0)
                 data = read_hex(address, 4 * BLOCK_LEN)
             irq(flag)
-            if lose_transition:
-                print("LVDT ADC BLOCK {} {} {} {}".format(block, a, b, data))
+            if lost_blocks:
+                print("{} ADC BLOCK {} {} {} {}".format(label, block, a, b, data))
 
         steady_peaks = (180, 100)
         expected_ratio = float(steady_peaks[1] - steady_peaks[0]) / sum(steady_peaks)
@@ -327,37 +327,36 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
                 and tuple(csr & ~PGA_MASK for csr in raised_csrs) ==
                 tuple(csr & ~PGA_MASK for csr in initial_csrs),
                 "в IRQ кадра #{} ожидалась одна запись новой ступени в каждый CSR".format(first))
-        prefix = "LVDT PGA REPLAY FRAME" if lose_transition else "LVDT PGA FRAME"
+        prefix = label + " FRAME"
         record_frame(prefix, first, first, weak_i, initial_gains, expected_ratio)
 
         # У переходных и карантинных блоков I обоих каналов отличаются от
         # свежего сигнала. Их попадание в окно изменит точную проекцию.
         stage_inputs((60, 400))
-        lost = int(lose_transition)
-        if lose_transition:
-            # HT блока first + 1 устаревает при завершении следующего TC.
-            # Сам TC уже перенёс вторую половину и остаётся для нового IRQ.
-            bus.WriteDoubleWord(DMA_INJECT, HT | LATE_TC)
-            irq(HT, pending=TC)
-            no_frame("потеря первого переходного блока")
-
-        transition_end = first + lost + QUARANTINE
+        transition_end = (lost_blocks[-1] if lost_blocks else first) + QUARANTINE
         next_frame = transition_end + WINDOW
-        for block in range(first + lost + 1, next_frame + 1):
+        for block in range(first + 1, next_frame + 1):
             if block == transition_end + 1:
                 fresh_i = stage_inputs(steady_peaks)
-            accept_block(block, pending_tc=lose_transition and block == first + 2)
+            if block in lost_blocks:
+                # HT устаревает при завершении следующего TC. Перенесённая
+                # вторая половина остаётся для отдельного IRQ.
+                bus.WriteDoubleWord(DMA_INJECT, HT | LATE_TC)
+                irq(HT, pending=TC)
+            else:
+                accept_block(block, pending_tc=block - 1 in lost_blocks)
             require(read_csrs() == raised_csrs and csr_writes() == (2, 2),
                     "лишняя запись OPAMP CSR, блок {}".format(block))
             if block < next_frame:
-                if lose_transition:
+                if lost_blocks:
                     no_frame("восстановление после потери, блок {}".format(block))
                 else:
                     frame(first, weak_i[0])
-        record_frame(prefix, next_frame, next_frame - lost, fresh_i, raised_gains, expected_ratio)
+        record_frame(prefix, next_frame, next_frame - len(lost_blocks), fresh_i, raised_gains, expected_ratio)
 
-    run_pga_scenario(lose_transition=False)
-    run_pga_scenario(lose_transition=True)
+    run_pga_scenario("LVDT PGA")
+    run_pga_scenario("LVDT PGA REPLAY", (first + 1,))
+    run_pga_scenario("LVDT PGA REPEAT", (first + 1, first + 3))
 
 
 def mc_run_dma_loss(layout, rtt, stop_frame):
