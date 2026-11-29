@@ -34,9 +34,24 @@ use crate::mechanical::{
 pub const USAGE: &str = "Использование: lvdt mechanical-points <separate|midpoint|midpoint-synthetic> [калибровка] \
                          --plateaus <файл-площадок> --max-spread <отсчёт> <gain-a gain-b|--block-gains> <запись.adc|-> \
                          <новая-таблица.txt>\n\
+                         Черновик файла площадок: lvdt mechanical-points <режим> [калибровка] --find-plateaus \
+                         --max-spread <отсчёт> <gain-a gain-b|--block-gains> <запись.adc|->\n\
                          Калибровка задаётся как в adc-replay. Формат площадок в docs/MECHANICAL.md.";
 
 const PLATEAU_HEADER: &str = "lvdt-plateaus-v1";
+
+/// A draft plateau needs this many consecutive steady windows. A single
+/// window cannot be told from one that straddles a move between two
+/// plateaus and happens to read steady.
+const MIN_DRAFT_WINDOWS: usize = 2;
+
+/// Consumer of the windows and gaps of a recording, in block order.
+trait WindowSink {
+    /// Window of `SMOOTHING_BLOCKS` blocks ending at `block`, with its
+    /// readout or None for a window without one.
+    fn frame(&mut self, block: BlockNumber, value: Option<ElectricalValue>);
+    fn gap(&mut self, first: BlockNumber, last: BlockNumber);
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Approach {
@@ -229,7 +244,9 @@ impl<'a> Collector<'a> {
             collected: plateaus.iter().map(|_| Collected::default()).collect(),
         }
     }
+}
 
+impl WindowSink for Collector<'_> {
     /// A window ending at `block` belongs to the plateau that holds all of
     /// its blocks. Windows that straddle a plateau edge saw the core move.
     fn frame(&mut self, block: BlockNumber, value: Option<ElectricalValue>) {
@@ -255,7 +272,9 @@ impl<'a> Collector<'a> {
             }
         }
     }
+}
 
+impl Collector<'_> {
     /// Fails with every plateau that has a gap, no valid window or a spread
     /// above `max_spread`.
     fn finish(self, max_spread: f64) -> Result<Vec<Summary>, String> {
@@ -306,6 +325,154 @@ impl<'a> Collector<'a> {
             Err(failures.join("\n"))
         }
     }
+}
+
+/// Run of consecutive valid windows whose readouts stay within the spread
+/// limit, with no gap or failed window between them.
+struct Segment {
+    /// End block of the first window; the segment starts its window earlier.
+    first_end: BlockNumber,
+    last:      BlockNumber,
+    values:    Vec<f64>,
+    low:       f64,
+    high:      f64,
+}
+
+impl Segment {
+    fn first(&self) -> BlockNumber {
+        BlockNumber(self.first_end.0 + 1 - SMOOTHING_BLOCKS)
+    }
+
+    fn mean(&self) -> f64 {
+        self.values.iter().sum::<f64>() / self.values.len() as f64
+    }
+}
+
+/// Finds draft plateaus greedily: a segment grows while max − min of its
+/// windows stays within `max_spread`, so a creeping core splits into short
+/// segments instead of joining a neighbour.
+struct PlateauFinder {
+    max_spread: f64,
+    current:    Option<Segment>,
+    found:      Vec<Segment>,
+}
+
+impl PlateauFinder {
+    fn new(max_spread: f64) -> Self {
+        Self {
+            max_spread,
+            current: None,
+            found: Vec::new(),
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(segment) = self.current.take() {
+            if segment.values.len() >= MIN_DRAFT_WINDOWS {
+                self.found.push(segment);
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<Segment> {
+        self.close();
+        self.found
+    }
+}
+
+impl WindowSink for PlateauFinder {
+    fn frame(&mut self, block: BlockNumber, value: Option<ElectricalValue>) {
+        let Some(ElectricalValue(value)) = value else {
+            self.close();
+            return;
+        };
+        if let Some(segment) = &mut self.current {
+            let (low, high) = (segment.low.min(value), segment.high.max(value));
+            if high - low <= self.max_spread {
+                segment.values.push(value);
+                (segment.low, segment.high, segment.last) = (low, high, block);
+                return;
+            }
+            self.close();
+        }
+        self.current = Some(Segment {
+            first_end: block,
+            last:      block,
+            values:    vec![value],
+            low:       value,
+            high:      value,
+        });
+    }
+
+    fn gap(&mut self, _: BlockNumber, _: BlockNumber) {
+        self.close();
+    }
+}
+
+/// Plateau file with placeholders for what only the bench knows. The `?`
+/// fields keep the draft from loading until the operator fills them in.
+fn write_draft(mut out: impl Write, segments: &[Segment], max_spread: f64) -> std::io::Result<()> {
+    writeln!(out, "{PLATEAU_HEADER}")?;
+    writeln!(
+        out,
+        "# Черновик --find-plateaus: не менее {MIN_DRAFT_WINDOWS} окон подряд с разбросом не выше {max_spread}."
+    )?;
+    writeln!(
+        out,
+        "# Замените ? координатой в мкм, подходом up|down и ролью fit|check, лишние строки удалите."
+    )?;
+    for segment in segments {
+        writeln!(
+            out,
+            "? ? {} {} ?  # mean={:+.6} spread={:.6} windows={}",
+            segment.first().0,
+            segment.last.0,
+            segment.mean(),
+            segment.high - segment.low,
+            segment.values.len()
+        )?;
+    }
+    Ok(())
+}
+
+/// Replays the recording into `sink`, keeping the readout of `axis`.
+fn observe(
+    mode: ReplayMode,
+    axis: Axis,
+    recording: &[OsString],
+    sink: &mut impl WindowSink,
+) -> Result<(), Box<dyn Error>> {
+    let (gains, source) = parse_recording(recording, USAGE)?;
+    let (readout, profile) = mode.into_readout();
+    let source = Path::new(source);
+    let any_block = replay_events(
+        open_recording(source.as_os_str())?,
+        readout,
+        profile,
+        gains,
+        |event| {
+            match event {
+                ReplayEvent::Frame(block, frame) => {
+                    let value = frame.reading.ok().map(|reading| {
+                        let (frame_axis, value) = Axis::response(reading.electrical);
+                        assert!(frame_axis == axis, "ось задана режимом воспроизведения");
+                        value
+                    });
+                    sink.frame(block, value);
+                }
+                ReplayEvent::Gap {
+                    first_missing,
+                    last_missing,
+                } => sink.gap(first_missing, last_missing),
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| format!("{}: {error}", source.display()))?;
+    if !any_block {
+        return Err(format!("{}: запись пуста", source.display()).into());
+    }
+    Ok(())
 }
 
 /// Table text in the `lvdt-mechanical-v1` format. Means are printed with
@@ -418,10 +585,15 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
     let axis = mode
         .axis()
         .ok_or("mechanical-points требует электрического профиля для midpoint")?;
-    let [plateaus_option, plan_path, spread_option, max_spread, rest @ ..] = rest else {
+    let (plan_path, rest) = match rest {
+        [option, rest @ ..] if option == "--find-plateaus" => (None, rest),
+        [option, path, rest @ ..] if option == "--plateaus" => (Some(path), rest),
+        _ => return Err(USAGE.into()),
+    };
+    let [spread_option, max_spread, rest @ ..] = rest else {
         return Err(USAGE.into());
     };
-    if plateaus_option != "--plateaus" || spread_option != "--max-spread" {
+    if spread_option != "--max-spread" {
         return Err(USAGE.into());
     }
     let max_spread = max_spread
@@ -429,35 +601,27 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value >= 0.)
         .ok_or("--max-spread требует конечного неотрицательного числа")?;
+
+    let Some(plan_path) = plan_path else {
+        let mut finder = PlateauFinder::new(max_spread);
+        observe(mode, axis, rest, &mut finder)?;
+        let segments = finder.finish();
+        if segments.is_empty() {
+            return Err(format!(
+                "в записи нет {MIN_DRAFT_WINDOWS} окон подряд с разбросом не выше {max_spread}"
+            )
+            .into());
+        }
+        write_draft(&mut *out, &segments, max_spread)?;
+        out.flush()?;
+        return Ok(());
+    };
     let [recording @ .., table_path] = rest else {
         return Err(USAGE.into());
     };
-    let (gains, source) = parse_recording(recording, USAGE)?;
     let plan = PlateauPlan::load(Path::new(plan_path))?;
-
-    let (readout, profile) = mode.into_readout();
     let mut collector = Collector::new(&plan.plateaus);
-    let any_block = replay_events(open_recording(source)?, readout, profile, gains, |event| {
-        match event {
-            ReplayEvent::Frame(block, frame) => {
-                let value = frame.reading.ok().map(|reading| {
-                    let (frame_axis, value) = Axis::response(reading.electrical);
-                    assert!(frame_axis == axis, "ось задана режимом воспроизведения");
-                    value
-                });
-                collector.frame(block, value);
-            }
-            ReplayEvent::Gap {
-                first_missing,
-                last_missing,
-            } => collector.gap(first_missing, last_missing),
-        }
-        Ok(())
-    })
-    .map_err(|error| format!("{}: {error}", Path::new(source).display()))?;
-    if !any_block {
-        return Err(format!("{}: запись пуста", Path::new(source).display()).into());
-    }
+    observe(mode, axis, recording, &mut collector)?;
     let summaries = collector.finish(max_spread)?;
 
     let text = table(axis, &plan, &summaries);
@@ -483,8 +647,57 @@ mod tests {
         BlockNumber,
         Collector,
         ElectricalValue,
+        PlateauFinder,
         PlateauPlan,
+        WindowSink,
     };
+
+    #[test]
+    fn finder_keeps_steady_runs_and_splits_creep_failures_and_gaps() {
+        let window = SMOOTHING_BLOCKS;
+        let mut finder = PlateauFinder::new(0.125);
+        let mut end = window;
+        let feed = |finder: &mut PlateauFinder, end: &mut u32, values: &[Option<f64>]| {
+            for value in values {
+                finder.frame(BlockNumber(*end), value.map(ElectricalValue));
+                *end += window;
+            }
+        };
+        // Steady: max − min equals the limit exactly (dyadic values).
+        feed(
+            &mut finder,
+            &mut end,
+            &[Some(1.), Some(1.0625), Some(0.9375), Some(1.)],
+        );
+        // A straddling window, then creep by 0.25 per window: no pair stays
+        // within the limit, so nothing joins the neighbours.
+        feed(
+            &mut finder,
+            &mut end,
+            &[Some(1.5), Some(2.), Some(2.25), Some(2.5), Some(2.75)],
+        );
+        feed(&mut finder, &mut end, &[Some(3.), Some(3.)]);
+        // A failed window and a gap end a run.
+        feed(&mut finder, &mut end, &[None, Some(4.), Some(4.), Some(4.)]);
+        finder.gap(BlockNumber(end), BlockNumber(end));
+        end += 1 + window;
+        feed(&mut finder, &mut end, &[Some(4.), Some(4.)]);
+        let found = finder.finish();
+        let summary: Vec<_> = found
+            .iter()
+            .map(|s| (s.first().0, s.last.0, s.values.len(), s.mean()))
+            .collect();
+        let w = window;
+        assert_eq!(
+            summary,
+            [
+                (1, 4 * w, 4, 1.),
+                (9 * w + 1, 11 * w, 2, 3.),
+                (12 * w + 1, 15 * w, 3, 4.),
+                (16 * w + 2, 18 * w + 1, 2, 4.),
+            ]
+        );
+    }
 
     const PLAN: &str = "lvdt-plateaus-v1 degree=3\n\
                         # x approach first last role\n\

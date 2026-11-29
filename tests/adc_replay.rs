@@ -331,42 +331,57 @@ fn mechanical_points(tag: &str, plan: &str, max_spread: &str, bytes: &[u8]) -> (
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    // A rejected plateau file ends the command before it reads stdin.
+    let sent = child.stdin.take().unwrap().write_all(bytes);
     let output = child.wait_with_output().unwrap();
+    if output.status.success() {
+        sent.unwrap();
+    }
     let table = std::fs::read_to_string(&table_path).ok();
     let _ = std::fs::remove_file(&plan_path);
     let _ = std::fs::remove_file(&table_path);
     (output, table)
 }
 
-#[test]
-fn mechanical_points_average_settled_plateaus_and_report_two_way_offset() {
-    // A continuous recording of 200-block plateaus: up from −40 to +40 µm,
-    // then down from +30 to −30 µm, where backlash leaves the core 1.5 µm
-    // above the indicated coordinate. The first 2 blocks are quarantine,
-    // so windows end at 66, 130, …: only the first plateau starts with an
-    // aligned window, every later one has a window that straddles its edge.
-    const BACKLASH_UM: f64 = 1.5;
-    let up = [-40, -30, -20, -10, 0, 10, 20, 30, 40];
-    let down = [30, 20, 10, 0, -10, -20, -30];
-    let fit = |x: i32| x % 20 == 0;
+/// Backlash of the down pass in `two_way_recording`.
+const BACKLASH_UM: f64 = 1.5;
+const TWO_WAY_UP: [i32; 9] = [-40, -30, -20, -10, 0, 10, 20, 30, 40];
+const TWO_WAY_DOWN: [i32; 7] = [30, 20, 10, 0, -10, -20, -30];
+
+/// A continuous recording of 200-block plateaus: up from −40 to +40 µm,
+/// then down from +30 to −30 µm, where backlash leaves the core 1.5 µm
+/// above the indicated coordinate. Every 20 µm of the up pass is a fit
+/// point. Returns the recording and its plateau file.
+fn two_way_recording() -> (Vec<u8>, String) {
     let mut bytes = Vec::new();
     let mut plan = String::from("lvdt-plateaus-v1\n");
-    let plateaus = up
-        .iter()
-        .map(|&x| (x, "up", f64::from(x)))
-        .chain(down.iter().map(|&x| (x, "down", f64::from(x) + BACKLASH_UM)));
+    let plateaus = TWO_WAY_UP.iter().map(|&x| (x, "up", f64::from(x))).chain(
+        TWO_WAY_DOWN
+            .iter()
+            .map(|&x| (x, "down", f64::from(x) + BACKLASH_UM)),
+    );
     for (index, (x, approach, actual)) in plateaus.enumerate() {
         let first = 1 + 200 * index as u32;
         let last = first + 199;
         record_position(&mut bytes, first..=last, |_| actual);
-        let role = if approach == "up" && fit(x) {
+        let role = if approach == "up" && x % 20 == 0 {
             "fit"
         } else {
             "check"
         };
         plan.push_str(&format!("{x} {approach} {first} {last} {role}\n"));
     }
+    (bytes, plan)
+}
+
+#[test]
+fn mechanical_points_average_settled_plateaus_and_report_two_way_offset() {
+    // The first 2 blocks are quarantine, so windows end at 66, 130, …: only
+    // the first plateau starts with an aligned window, every later one has
+    // a window that straddles its edge.
+    let (up, down) = (TWO_WAY_UP, TWO_WAY_DOWN);
+    let fit = |x: i32| x % 20 == 0;
+    let (bytes, plan) = two_way_recording();
     let (output, table) = mechanical_points("offset", &plan, "0.0001", &bytes);
     assert!(output.status.success(), "{output:?}");
     let report = String::from_utf8(output.stdout).unwrap();
@@ -427,15 +442,117 @@ fn mechanical_points_average_settled_plateaus_and_report_two_way_offset() {
     eprintln!("{report}");
 }
 
-#[test]
-fn mechanical_points_reject_creeping_and_interrupted_plateaus_without_a_table() {
+/// Plateaus at −10, 0 and 10 µm. The core creeps by 1 µm across the
+/// second one, and block 451 of the third is missing.
+fn creep_recording() -> Vec<u8> {
     let mut bytes = Vec::new();
-    let plan = "lvdt-plateaus-v1\n-10 up 1 200 fit\n0 up 201 400 fit\n10 up 401 600 fit\n";
     record_position(&mut bytes, 1..=200, |_| -10.);
-    // The core creeps by 1 µm across the second plateau.
     record_position(&mut bytes, 201..=400, |block| f64::from(block - 201) / 200.);
     record_position(&mut bytes, 401..=450, |_| 10.);
     record_position(&mut bytes, 452..=600, |_| 10.);
+    bytes
+}
+
+/// Runs `mechanical-points separate --find-plateaus` at fixed gains 2/2.
+fn find_plateaus(max_spread: &str, bytes: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args([
+            "mechanical-points",
+            "separate",
+            "--find-plateaus",
+            "--max-spread",
+            max_spread,
+            "2",
+            "2",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// First and last block of each draft plateau line.
+fn draft_blocks(draft: &str) -> Vec<[u32; 2]> {
+    draft
+        .lines()
+        .skip(1)
+        .filter(|l| !l.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields[..2], ["?", "?"], "{line}");
+            assert_eq!(fields[4], "?", "{line}");
+            [fields[2].parse().unwrap(), fields[3].parse().unwrap()]
+        })
+        .collect()
+}
+
+#[test]
+fn draft_plateaus_reproduce_the_report_once_coordinates_are_filled_in() {
+    let (bytes, plan) = two_way_recording();
+    let output = find_plateaus("0.0001", &bytes);
+    assert!(output.status.success(), "{output:?}");
+    let draft = String::from_utf8(output.stdout).unwrap();
+    assert!(draft.starts_with("lvdt-plateaus-v1\n"), "{draft}");
+    let found = draft_blocks(&draft);
+    let planned: Vec<Vec<&str>> = plan
+        .lines()
+        .skip(1)
+        .map(|l| l.split_whitespace().collect())
+        .collect();
+    assert_eq!(found.len(), planned.len(), "{draft}");
+    // Each draft plateau lies inside the planned one: the windows that
+    // straddle a move are left out.
+    let mut filled = String::from("lvdt-plateaus-v1\n");
+    for ([first, last], planned) in found.iter().zip(&planned) {
+        let [x, approach, planned_first, planned_last, role] = planned[..] else {
+            unreachable!()
+        };
+        assert!(
+            planned_first.parse::<u32>().unwrap() <= *first && *last <= planned_last.parse().unwrap(),
+            "{draft}"
+        );
+        filled.push_str(&format!("{x} {approach} {first} {last} {role}\n"));
+    }
+    // The placeholders keep the draft itself from loading.
+    let (output, table) = mechanical_points("draft-raw", &draft, "0.0001", &bytes);
+    assert!(!output.status.success() && table.is_none());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("строка 4: координата")
+    );
+
+    let report = |plan: &str, tag| {
+        let (output, _) = mechanical_points(tag, plan, "0.0001", &bytes);
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.lines()
+            .map(|line| {
+                line.split_whitespace()
+                    .filter(|f| !f.starts_with("blocks="))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(report(&filled, "draft-filled"), report(&plan, "draft-plan"));
+
+    // The creeping plateau yields no draft line and does not join a
+    // neighbour; the gap splits off the window before it.
+    let output = find_plateaus("0.0001", &creep_recording());
+    assert!(output.status.success(), "{output:?}");
+    let draft = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(draft_blocks(&draft), [[3, 194], [454, 581]], "{draft}");
+}
+
+#[test]
+fn mechanical_points_reject_creeping_and_interrupted_plateaus_without_a_table() {
+    let bytes = creep_recording();
+    let plan = "lvdt-plateaus-v1\n-10 up 1 200 fit\n0 up 201 400 fit\n10 up 401 600 fit\n";
     let (output, table) = mechanical_points("creep", plan, "0.0001", &bytes);
     assert!(!output.status.success());
     assert!(table.is_none());
