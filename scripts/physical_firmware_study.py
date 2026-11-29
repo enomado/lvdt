@@ -70,6 +70,13 @@ def solve(case):
 
 @lru_cache(maxsize=None)
 def _solve(case):
+    model = build_model(case)
+    period = periodic_response(model, case.topology, FREQUENCY_HZ, case.drive_rms,
+                               case.steps)
+    return model, period
+
+
+def build_model(case):
     circuit = replace(Circuit(), amplifier_input_ohm=case.load_ohm,
                       separate_input_ohm=case.load_ohm)
     saturating = case.nonlinear or case.saturating
@@ -87,13 +94,14 @@ def _solve(case):
         # but its external load is open. The ADC side is held at its bias.
         # This is NOT an internal winding break or a floating-input model.
         model = replace(model, midpoint_load_ohm=None)
-    period = periodic_response(model, case.topology, FREQUENCY_HZ, case.drive_rms,
-                               case.steps)
-    return model, period
+    return model
 
 
 def sampled(case):
-    _, period = solve(case)
+    return sampled_period(case, solve(case)[1])
+
+
+def sampled_period(case, period):
     assert case.steps % ADC_SAMPLES == 0
     stride = case.steps // ADC_SAMPLES
     values = []
@@ -242,18 +250,29 @@ TRAVEL_CHECK_UM = (-62, -55, -33, -8, 12, 38, 58)
 TRAVEL_DRIVE_RMS = {"separate": 1.1, "midpoint": 1.8}
 
 
-def travel_case(topology, x_um):
+def travel_case(topology, x_um, memory=False):
+    """`memory` adds the pinning and viscosity of `nonlinear` to the saturation."""
     return Case(f"{topology}_travel_{x_um}", topology, x_um,
-                drive_rms=TRAVEL_DRIVE_RMS[topology], saturating=True, steps=256)
+                drive_rms=TRAVEL_DRIVE_RMS[topology], saturating=True, nonlinear=memory,
+                steps=256)
+
+
+def peak_saturation(model, period):
+    """Largest |J|/Js reached by any path in the period."""
+    return max(abs(p.material.polarization_t(x)) / p.material.saturation_polarization_t
+               for s in period.samples
+               for p, x in zip(model.paths, s.state.reduced_fields))
 
 
 def travel_point(case):
-    """ADC inputs and the largest |J|/Js reached by any path in the period."""
     model, period = solve(case)
-    saturation = max(abs(p.material.polarization_t(x)) / p.material.saturation_polarization_t
-                     for s in period.samples
-                     for p, x in zip(model.paths, s.state.reduced_fields))
-    return sampled(case), saturation
+    return sampled(case), peak_saturation(model, period)
+
+
+def off_null_phase(topology, memory=False):
+    # Off-null phase at the same material and drive, as in emit().
+    cal = sampled(travel_case(topology, 10, memory))
+    return cmath.phase(fundamental(v[0] for v in cal) / fundamental(v[1] for v in cal))
 
 
 def emit_travel(writer):
@@ -263,9 +282,7 @@ def emit_travel(writer):
     with ProcessPoolExecutor(max_workers=4) as pool:
         points = list(pool.map(travel_point, cases))
     for topology in ("separate", "midpoint"):
-        # Off-null phase at the same material and drive, as in emit().
-        cal = sampled(travel_case(topology, 10))
-        phase = cmath.phase(fundamental(v[0] for v in cal) / fundamental(v[1] for v in cal))
+        phase = off_null_phase(topology)
         for case, (values, saturation) in zip(cases, points):
             if case.topology != topology:
                 continue
@@ -275,12 +292,52 @@ def emit_travel(writer):
             writer.writerows(("sample", a, b) for a, b in values)
 
 
+def travel_passes(topology):
+    """One continuous history: settle at -70 um from the demagnetized state,
+    step up through every travel coordinate to +70 um, then back down.
+
+    Each position starts from the last state of the previous one, so currents,
+    flux, pinned polarization and viscosity carry over; the core is moved
+    between two samples. Returns (direction, case, ADC period, saturation),
+    with the turning point +70 um closing the up pass and opening the down pass.
+    """
+    xs = sorted((*TRAVEL_FIT_UM, *TRAVEL_CHECK_UM))
+    state, result = None, []
+    for direction, order in (("up", xs), ("down", xs[::-1])):
+        for x in order:
+            case = travel_case(topology, x, memory=True)
+            model = build_model(case)
+            period = periodic_response(model, topology, FREQUENCY_HZ, case.drive_rms, case.steps,
+                                       max_cycles=300, initial_state=state)
+            state = period.samples[-1].state
+            result.append((direction, case, sampled_period(case, period),
+                           peak_saturation(model, period)))
+    return result
+
+
+def emit_travel_passes(writer):
+    topologies = ("separate", "midpoint")
+    # Each history is sequential; the two topologies run side by side.
+    with ProcessPoolExecutor(max_workers=2) as pool:
+        histories = list(pool.map(travel_passes, topologies))
+    for topology, history in zip(topologies, histories):
+        phase = off_null_phase(topology, memory=True)
+        for direction, case, values, saturation in history:
+            expected, _, _ = oracle(case, values, phase)
+            writer.writerow(("pass", topology, direction, case.x_um, int(case.x_um in TRAVEL_FIT_UM),
+                             phase, *case.fixed_gains, expected.real, expected.imag, saturation))
+            writer.writerows(("sample", a, b) for a, b in values)
+
+
 def main():
     if sys.argv[1:] == ["travel"]:
         emit_travel(csv.writer(sys.stdout))
         return
+    if sys.argv[1:] == ["travel-passes"]:
+        emit_travel_passes(csv.writer(sys.stdout))
+        return
     if sys.argv[1:]:
-        sys.exit("usage: physical_firmware_study.py [travel]")
+        sys.exit("usage: physical_firmware_study.py [travel|travel-passes]")
     emit(csv.writer(sys.stdout))
 
 

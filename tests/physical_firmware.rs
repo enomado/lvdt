@@ -801,8 +801,20 @@ fn nominal_midpoint_profile(setup: &ReadoutSetup, signal_residual_rms_v: f64) ->
     measurements
 }
 
-/// One stationary position of the saturated travel sweep (`travel` fixture).
+/// History behind a travel point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TravelPass {
+    /// `travel`: periodic solution from the demagnetized state, no memory.
+    Independent,
+    /// `travel-passes`: the core moved up from −70 µm, or back down from
+    /// +70 µm, with the material state carried between positions.
+    Up,
+    Down,
+}
+
+/// One stationary position of a saturated travel sweep.
 struct TravelPoint {
+    pass:        TravelPass,
     position_um: f64,
     /// Part of the calibration table; the other positions only check it.
     fit:         bool,
@@ -814,41 +826,110 @@ struct TravelPoint {
     samples:     Vec<[f64; 2]>,
 }
 
+/// Parses `travel` or `travel-passes` records. A `pass` record carries the
+/// direction as an extra third field; the remaining fields match `travel`.
+fn travel_points(argument: &str) -> Vec<TravelPoint> {
+    let mut points = Vec::<TravelPoint>::new();
+    for line in model_fixture(&[argument]).lines() {
+        let f: Vec<_> = line.split(',').collect();
+        let number = |k: usize| f[k].parse::<f64>().unwrap();
+        let (pass, at) = match (f[0], f.get(2).copied()) {
+            ("travel", _) => (TravelPass::Independent, 2),
+            ("pass", Some("up")) => (TravelPass::Up, 3),
+            ("pass", Some("down")) => (TravelPass::Down, 3),
+            ("sample", _) => {
+                points.last_mut().unwrap().samples.push([number(1), number(2)]);
+                continue;
+            }
+            _ => panic!("unknown travel record {line}"),
+        };
+        points.push(TravelPoint {
+            pass,
+            position_um: number(at),
+            fit: f[at + 1] == "1",
+            setup: ReadoutSetup {
+                mode:  if f[1] == "separate" {
+                    ReadoutMode::Separate
+                } else {
+                    ReadoutMode::Midpoint
+                },
+                swap:  false,
+                phase: number(at + 2) as f32,
+                fixed: [number(at + 3), number(at + 4)],
+            },
+            expected: number(at + 5),
+            saturation: number(at + 7),
+            samples: Vec::new(),
+        });
+    }
+    assert_eq!(points.len(), if argument == "travel" { 28 } else { 56 });
+    assert!(points.iter().all(|p| p.samples.len() == LUT_LEN));
+    points
+}
+
 fn travel() -> &'static [TravelPoint] {
     static TRAVEL: OnceLock<Vec<TravelPoint>> = OnceLock::new();
-    TRAVEL.get_or_init(|| {
-        let mut points = Vec::<TravelPoint>::new();
-        for line in model_fixture(&["travel"]).lines() {
-            let f: Vec<_> = line.split(',').collect();
-            let number = |k: usize| f[k].parse::<f64>().unwrap();
-            match f[0] {
-                "travel" => {
-                    points.push(TravelPoint {
-                        position_um: number(2),
-                        fit:         f[3] == "1",
-                        setup:       ReadoutSetup {
-                            mode:  if f[1] == "separate" {
-                                ReadoutMode::Separate
-                            } else {
-                                ReadoutMode::Midpoint
-                            },
-                            swap:  false,
-                            phase: number(4) as f32,
-                            fixed: [number(5), number(6)],
-                        },
-                        expected:    number(7),
-                        saturation:  number(9),
-                        samples:     Vec::new(),
-                    })
-                }
-                "sample" => points.last_mut().unwrap().samples.push([number(1), number(2)]),
-                _ => panic!("unknown travel record"),
+    TRAVEL.get_or_init(|| travel_points("travel"))
+}
+
+/// `adc-replay` for a travel setup. Midpoint judges harmonics by the
+/// profile's absolute residual limit: saturation leaves up to ~80 mV RMS
+/// outside the fundamental at the ends, so the nominal profile written to
+/// `profile` gets a limit above it. Separate keeps its fixed 2 % distortion
+/// limit.
+fn travel_replay(setup: &ReadoutSetup, profile: &MeasurementFile) -> Command {
+    if setup.mode == ReadoutMode::Separate {
+        return replay_command(setup);
+    }
+    fs::write(&profile.0, nominal_midpoint_profile(setup, 0.2)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
+    command
+        .args(["adc-replay", "midpoint", "--profile"])
+        .arg(&profile.0);
+    command
+}
+
+/// Records each point as a plateau at PGA ×2/×4 without clipping, replays it
+/// and checks every frame against the independent projection. Returns the
+/// recording and the frame ratios in point order.
+fn replay_travel(points: &[&TravelPoint], profile: &MeasurementFile) -> (Vec<u8>, Vec<f64>) {
+    let setup = &points[0].setup;
+    let pga = Pga::new(PgaGain::X2, PgaGain::X4);
+    let periods: Vec<_> = points
+        .iter()
+        .map(|p| {
+            for (channel, gain) in [(0, 2.), (1, 4.)] {
+                let peak = p
+                    .samples
+                    .iter()
+                    .map(|s| (s[channel] * p.setup.fixed[channel] * gain).abs());
+                assert!(
+                    peak.fold(0., f64::max) < 1.5,
+                    "ADC clipping at {} µm",
+                    p.position_um
+                );
             }
-        }
-        assert_eq!(points.len(), 28);
-        assert!(points.iter().all(|p| p.samples.len() == LUT_LEN));
-        points
-    })
+            adc_words(&pga, p.setup.fixed, &p.samples, 0, 0., 0.)
+        })
+        .collect();
+    let recording = plateau_recording(&periods);
+    let electrical = replay_stdin(&mut travel_replay(setup, profile), &recording);
+    let ratios: Vec<f64> = electrical
+        .lines()
+        .filter(|l| l.starts_with("frame "))
+        .map(|l| field(l, "ratio="))
+        .collect();
+    assert_eq!(ratios.len(), points.len(), "{electrical}");
+    for (point, ratio) in points.iter().zip(&ratios) {
+        assert!(
+            (ratio - point.expected).abs() < 1e-4,
+            "{:?} {} µm: firmware {ratio}, projection {}",
+            point.pass,
+            point.position_um,
+            point.expected
+        );
+    }
+    (recording, ratios)
 }
 
 #[test]
@@ -875,58 +956,8 @@ fn polynomial_mechanical_calibration_removes_saturated_travel_nonlinearity() {
             );
         }
         let setup = &points[0].setup;
-        // Midpoint judges harmonics by the profile's absolute residual limit.
-        // Saturation leaves up to ~80 mV RMS outside the fundamental at the
-        // ends, so the nominal profile gets a limit above it. Separate keeps
-        // its fixed 2 % distortion limit.
-        if mode == ReadoutMode::Midpoint {
-            fs::write(&profile.0, nominal_midpoint_profile(setup, 0.2)).unwrap();
-        }
-        let replay = || {
-            if mode == ReadoutMode::Midpoint {
-                let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
-                command
-                    .args(["adc-replay", "midpoint", "--profile"])
-                    .arg(&profile.0);
-                command
-            } else {
-                replay_command(setup)
-            }
-        };
-        let pga = Pga::new(PgaGain::X2, PgaGain::X4);
-        let periods: Vec<_> = points
-            .iter()
-            .map(|p| {
-                for (channel, gain) in [(0, 2.), (1, 4.)] {
-                    let peak = p
-                        .samples
-                        .iter()
-                        .map(|s| (s[channel] * p.setup.fixed[channel] * gain).abs());
-                    assert!(
-                        peak.fold(0., f64::max) < 1.5,
-                        "ADC clipping at {} µm",
-                        p.position_um
-                    );
-                }
-                adc_words(&pga, p.setup.fixed, &p.samples, 0, 0., 0.)
-            })
-            .collect();
-        let recording = plateau_recording(&periods);
-        let electrical = replay_stdin(&mut replay(), &recording);
-        let ratios: Vec<f64> = electrical
-            .lines()
-            .filter(|l| l.starts_with("frame "))
-            .map(|l| field(l, "ratio="))
-            .collect();
-        assert_eq!(ratios.len(), points.len(), "{electrical}");
-        for (point, ratio) in points.iter().zip(&ratios) {
-            assert!(
-                (ratio - point.expected).abs() < 1e-4,
-                "{name} {} µm: firmware {ratio}, projection {}",
-                point.position_um,
-                point.expected
-            );
-        }
+        let replay = || travel_replay(setup, &profile);
+        let (recording, ratios) = replay_travel(&points, &profile);
         // The saturated characteristic is monotone over the whole travel.
         let mut by_position: Vec<_> = points.iter().zip(&ratios).collect();
         by_position.sort_by(|a, b| a.0.position_um.total_cmp(&b.0.position_um));
@@ -982,6 +1013,102 @@ fn polynomial_mechanical_calibration_removes_saturated_travel_nonlinearity() {
         eprintln!(
             "{name}: held-out max error linear {linear:.4} µm, cubic {cubic:.4} µm, quintic {quintic:.4} µm"
         );
+    }
+}
+
+#[test]
+fn one_calibration_reads_both_travel_directions_of_pinned_core_alike() {
+    let path = MeasurementFile(std::env::temp_dir().join(format!("lvdt-passes-{}.txt", std::process::id())));
+    let profile =
+        MeasurementFile(std::env::temp_dir().join(format!("lvdt-passes-profile-{}.txt", std::process::id())));
+    let history = travel_points("travel-passes");
+    for mode in [ReadoutMode::Separate, ReadoutMode::Midpoint] {
+        let name = if mode == ReadoutMode::Separate {
+            "separate"
+        } else {
+            "midpoint"
+        };
+        let points: Vec<_> = history.iter().filter(|p| p.setup.mode == mode).collect();
+        let [up, down] = [TravelPass::Up, TravelPass::Down].map(|pass| {
+            points
+                .iter()
+                .copied()
+                .filter(|p| p.pass == pass)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!((up.len(), down.len()), (14, 14));
+        assert!(up.windows(2).all(|w| w[0].position_um < w[1].position_um));
+        assert!(down.windows(2).all(|w| w[0].position_um > w[1].position_um));
+        // Pinning and viscosity are active: at the same coordinates and drive
+        // the characteristic differs from the memoryless sweep.
+        let stationary = |x: f64| {
+            travel()
+                .iter()
+                .find(|p| p.setup.mode == mode && p.position_um == x)
+                .unwrap()
+        };
+        let change = (up[0].expected - stationary(-70.).expected).abs();
+        assert!(change > 0.01, "{name}: {change}");
+        assert!(up[0].saturation > 0.97 && up[13].saturation > 0.97, "{name}");
+
+        let (recording, ratios) = replay_travel(&points, &profile);
+        // One table from the up pass, degree 5, applied to both passes.
+        let mut table = format!("lvdt-mechanical-v1 {name}-ratio degree=5\n");
+        for (point, ratio) in points.iter().zip(&ratios) {
+            if point.pass == TravelPass::Up && point.fit {
+                table.push_str(&format!("{} {ratio:.6}\n", point.position_um));
+            }
+        }
+        let summary = mechanical_calibration(&path, &table);
+        eprint!("{name}: {summary}");
+        let calibrated = replay_stdin(
+            travel_replay(&points[0].setup, &profile)
+                .arg("--mechanical")
+                .arg(&path.0),
+            &recording,
+        );
+        let positions: Vec<f64> = calibrated
+            .lines()
+            .filter(|l| l.starts_with("frame "))
+            .map(|l| field(l, "position_um="))
+            .collect();
+        assert_eq!(positions.len(), points.len(), "{calibrated}");
+        let reading = |pass, x: f64| {
+            let index = points
+                .iter()
+                .position(|p| p.pass == pass && p.position_um == x)
+                .unwrap();
+            (ratios[index], positions[index])
+        };
+        let mut worst = [0f64; 3];
+        for point in &up {
+            let x = point.position_um;
+            let [(ratio_up, at_up), (ratio_down, at_down)] =
+                [TravelPass::Up, TravelPass::Down].map(|pass| reading(pass, x));
+            let [error_up, error_down, difference] = [at_up - x, at_down - x, at_up - at_down];
+            eprintln!(
+                "{name} x={x:+} µm fit={} up={error_up:+.4} down={error_down:+.4} up−down={difference:+.6} µm \
+                 ratio up−down={:+.3e}",
+                point.fit,
+                ratio_up - ratio_down
+            );
+            if !point.fit {
+                worst[0] = worst[0].max(error_up.abs());
+                worst[1] = worst[1].max(error_down.abs());
+            }
+            worst[2] = worst[2].max(difference.abs());
+        }
+        eprintln!(
+            "{name}: held-out max error up {:.4} µm, down {:.4} µm; max up−down {:.6} µm",
+            worst[0], worst[1], worst[2]
+        );
+        // Every path swings past its pinning band each period, so the periodic
+        // state is unique and the two approaches read alike to the printed
+        // precision. What remains is the quintic's error at held-out points,
+        // the same on both passes: pinning sharpens the knee at the ends
+        // (0.34 µm at −62 µm for Separate).
+        assert!(worst[2] <= 1e-3, "{name}: {worst:?}");
+        assert!(worst[0] == worst[1] && worst[0] < 0.4, "{name}: {worst:?}");
     }
 }
 
