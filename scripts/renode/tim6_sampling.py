@@ -8,6 +8,7 @@ DMA1_CNDTR1 = 0x4002000c
 ADC1_DR, ADC2_DR, ADC_CDR = 0x50000040, 0x50000140, 0x5000030c
 ADC1_EVENT, ADC2_EVENT = 0x500003f4, 0x500003f8
 ADC_FLAGS = 0xf0
+NVIC_ISPR0, IRQ12_BIT = 0xe000e200, 1 << 12
 
 WARMUP = 3
 RING_WORDS = 2 * BLOCK_LEN
@@ -18,6 +19,7 @@ def run_tim6_sampling():
     machine = monitor.Machine
     bus = machine.SystemBus
     read = bus.ReadDoubleWord
+    write = bus.WriteDoubleWord
 
     def check(address, expected, stage):
         actual = read(address)
@@ -25,7 +27,7 @@ def run_tim6_sampling():
             stage, address, actual, expected))
 
     def step(event, stage):
-        bus.WriteDoubleWord(TIM6_STEP, 1)
+        write(TIM6_STEP, 1)
         drive = LUT[(event - 2) % BLOCK_LEN] if event > 1 else 0
         check(TIM6_STEP, event, stage)
         check(DAC_DOR1, drive, stage)
@@ -75,9 +77,57 @@ def run_tim6_sampling():
     require(not failures, "; ".join(failures))
     require(pre_start == [ring], "не пройдено окно между CCR2.EN и ADSTART")
 
+    ccr = read(DMA1_CCR2)
+    trace = []
+    late_ht_event = WARMUP + 2 * RING_WORDS + BLOCK_LEN
+
+    def irq_state():
+        return read(DMA1_ISR) & ADC_FLAGS, read(DMA_IRQ_LINE)
+
+    def on_entry(_cpu, _address):
+        trace.append(("entry",) + irq_state())
+
+    def before_ifcr(_cpu, _address, _width, value):
+        if read(TIM6_STEP) == late_ht_event:
+            # Маска IFCR уже вычислена из HT. Вторую половину переносим
+            # пословно от TIM6 до применения W1C.
+            for _ in range(BLOCK_LEN):
+                write(TIM6_STEP, 1)
+        trace.append(("W1C", value) + irq_state())
+        if value == TE:
+            # TE уже сбросил EN. Выключаем TEIE, пока TE ещё в ISR.
+            write(DMA1_CCR2, read(DMA1_CCR2) & ~(TE >> 4))
+            trace.append(("mask",) + irq_state())
+
+    cpu = machine["sysbus.cpu"]
+    # Нативный hook исключений Cortex-M сообщает внутренний код CPU.
+    # Адрес из таблицы векторов ELF считает входы именно в DMA1_CH2.
+    cpu.AddHook(read(cpu.VectorTableOffset + 4 * IRQ) & ~1, on_entry)
+    bus.AddWatchpointHook(DMA1_IFCR, SysbusAccessWidth.DoubleWord, Access.Write, before_ifcr)
+
+    def run_and_check(stage, events, state=(0, 0)):
+        run_for("0.0004")
+        require(trace == events, "{}: события IRQ {}, ожидались {}".format(stage, trace, events))
+        del trace[:]
+        require(irq_state() == state, "{}: ISR и линия {}, ожидались {}".format(
+            stage, irq_state(), state))
+        require(not read(NVIC_ISPR0) & IRQ12_BIT, stage + ": IRQ12 остался pending")
+
+    def unmask(flag, stage):
+        run_and_check(stage + ", разрешение снято", [], state=(flag, 0))
+        write(DMA1_CCR2, read(DMA1_CCR2) | (flag >> 4))
+        require(irq_state() == (flag, 1) and read(NVIC_ISPR0) & IRQ12_BIT,
+                stage + ": разрешение уже установленного флага не подняло IRQ12")
+
     for index in range(2 * RING_WORDS):
         event = WARMUP + index + 1
         stage = "TIM6 #{}, слово ADC #{}".format(event, index + 1)
+        slot = index % RING_WORDS
+        remaining = RING_WORDS - (slot + 1) % RING_WORDS
+        flag = {BLOCK_LEN: HT, RING_WORDS: TC}.get(remaining, 0)
+        masked = flag and index >= RING_WORDS
+        if masked:
+            write(DMA1_CCR2, ccr & ~(flag >> 4))
         drive = step(event, stage)
         # За два оборота метка event монотонна. Первый и второй обороты
         # имеют ту же фазу LUT, но различаются в каждом сохранённом слове.
@@ -90,20 +140,39 @@ def run_tim6_sampling():
         check(ADC2_DR, b, stage)
         check(ADC_CDR, word, stage)
 
-        slot = index % RING_WORDS
         expected[slot] = word
         check_ring(ring, stage)
-        remaining = RING_WORDS - (slot + 1) % RING_WORDS
         check(DMA1_CNDTR2, remaining, stage)
-        flag = {BLOCK_LEN: HT, RING_WORDS: TC}.get(remaining, 0)
-        isr = read(DMA1_ISR)
-        require(isr & ADC_FLAGS == flag, "{}: ISR 0x{:02x}, ожидалось 0x{:02x}".format(
-            stage, isr & ADC_FLAGS, flag))
+        require(irq_state() == (flag, int(bool(flag and not masked))),
+                "{}: неожиданные ISR и линия IRQ {}".format(stage, irq_state()))
         if flag:
-            dma_irq(machine, flag, pending=isr & 0x0f)
+            if masked:
+                unmask(flag, stage)
+            run_and_check(stage, [("entry", flag, 1), ("W1C", flag, flag, 1)])
 
-    print("LVDT TIM6 SAMPLING PASS ({} DAC-only updates; {} CDR words, HT/TC at 128/256/384/512)".format(
-        WARMUP, 2 * RING_WORDS))
+    for _ in range(BLOCK_LEN):
+        write(TIM6_STEP, 1)
+    run_and_check("поздний TC", [
+        ("entry", HT, 1), ("W1C", HT, HT | TC, 1),
+        ("entry", TC, 1), ("W1C", TC, TC, 1),
+    ])
+    check(DMA1_CNDTR2, RING_WORDS, "после позднего TC")
+    check(TIM6_STEP, WARMUP + 3 * RING_WORDS, "после позднего TC")
+    run_and_check("после W1C для TC", [])
+
+    write(DMA1_CCR2, ccr & ~(TE >> 4))
+    write(DMA_INJECT, TE)
+    require(not read(DMA1_CCR2) & EN, "ошибка переноса не сбросила EN")
+    unmask(TE, "TE")
+    run_and_check("TE", [
+        ("entry", TE, 1), ("W1C", TE, TE, 1), ("mask", TE, 0),
+    ])
+    write(DMA1_CCR2, ccr & ~EN)
+    run_and_check("после W1C для TE", [])
+
+    print("LVDT TIM6 SAMPLING PASS ({} DAC-only updates; {} CDR words, HT/TC at 128/256/384/512; "
+          "late TC re-entered IRQ12; HT/TC/TE masked and acknowledged; line idle after W1C)".format(
+              WARMUP, 2 * RING_WORDS))
 
 
 def mc_run_tim6_sampling():

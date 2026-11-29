@@ -15,6 +15,7 @@ DMA1_CCR2 = DMA1_ISR + 0x1c
 DMA1_CNDTR2 = DMA1_CCR2 + 4
 DMA1_CMAR2 = DMA1_CCR2 + 12
 DMA_INJECT = DMA1_ISR + 0x100
+DMA_IRQ_LINE = DMA1_ISR + 0x108
 DMA_INPUT = DMA1_ISR + 0x200
 LATE_TC = 1 << 8
 EN = 1
@@ -78,11 +79,9 @@ def stage_period(bus, amplitudes):
     return tuple(sum(delta * ref for delta, ref in zip(channel, REFERENCE)) for channel in (a, b))
 
 
-def dma_irq(machine, ack, pending=0):
-    machine["sysbus.nvic"].SetPendingIRQ(IRQ)
+def service_dma_irq(bus, ack, pending=0):
     run_for("0.0004")
     # Чтение IFCR в стенде возвращает маску последней записи W1C.
-    bus = machine.SystemBus
     actual_ack = bus.ReadDoubleWord(DMA1_IFCR)
     actual_pending = bus.ReadDoubleWord(DMA1_ISR)
     require((actual_ack, actual_pending) == (ack, pending),
@@ -94,7 +93,14 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
     tag_addr, tag_size, sequence_addr, i_addr, i_b_addr, frame_addr, frame_size = layout
     machine = monitor.Machine
     bus = machine.SystemBus
-    ring = boot(bus)
+
+    def boot_for_manual_irq():
+        ring = boot(bus)
+        # Эти сценарии читают SRAM между двумя входами даже при ожидающем TC.
+        bus.WriteDoubleWord(DMA_IRQ_LINE, 0)
+        return ring
+
+    ring = boot_for_manual_irq()
 
     # Начальное latest=None даёт значение дискриминанта из этого ELF.
     def tag():
@@ -118,7 +124,8 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
         return stage_period(bus, (amplitude, amplitude))[0]
 
     def irq(ack, pending=0):
-        dma_irq(machine, ack, pending)
+        machine["sysbus.nvic"].SetPendingIRQ(IRQ)
+        service_dma_irq(bus, ack, pending)
 
     def complete_half(flag):
         bus.WriteDoubleWord(DMA_INJECT, flag)
@@ -205,7 +212,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
 
     monitor.Parse("machine Reset")
     require(bus.ReadDoubleWord(DMA1_CCR2) == 0, "сброс не очистил CCR2")
-    ring = boot(bus)
+    ring = boot_for_manual_irq()
     no_frame("после сброса")
     stage_block(-1024)
     for k in range(1, QUARANTINE + 1):
@@ -280,7 +287,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
 
     def run_pga_scenario(lose_transition):
         monitor.Parse("machine Reset")
-        pga_ring = boot(bus)
+        pga_ring = boot_for_manual_irq()
         no_frame("перед сценарием PGA")
         initial_csrs = read_csrs()
         initial_gains = pga_gains(initial_csrs)

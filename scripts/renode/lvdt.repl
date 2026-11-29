@@ -151,11 +151,27 @@ if request.IsInit:
     EN = 1
     ADC1_CR, ADSTART = 0x50000008, 1 << 2
     TC, HT, TE = 0x20, 0x40, 0x80
-    INJECT, DMA_REQUEST, INPUT = 0x100, 0x104, 0x200
+    INJECT, DMA_REQUEST, IRQ_LINE, INPUT = 0x100, 0x104, 0x108, 0x200
     LATE_TC = 1 << 8
     registers = {}
     late_tc = False
     reload_count = {CNDTR1: 0, CNDTR2: 0}
+    irq_connected = True
+    irq_level = globals().get("irq_level", False)
+
+    def update_irq():
+        global irq_level
+        # Флаги HT/TC/TE в ISR сдвинуты на четыре бита относительно
+        # соответствующих разрешений CCR2. TE сбрасывает EN, но оставляет TEIE.
+        flags = registers.get(ISR, 0) & (HT | TC | TE)
+        level = irq_connected and bool(flags & (registers.get(CCR2, 0) << 4))
+        if level != irq_level:
+            irq_level = level
+            self.GetMachine()["sysbus.nvic"].OnGPIO(12, irq_level)
+
+    def set_flags(flags):
+        registers[ISR] = registers.get(ISR, 0) | flags
+        update_irq()
 
     def transfer(request_id):
         # Запросы DAC1_CH1 и ADC1. CCR задаёт направление, ширину
@@ -184,7 +200,8 @@ if request.IsInit:
         remaining -= 1
         registers[cndtr] = remaining or total
         flag = 2 if remaining == 0 else 4 if remaining == total // 2 else 0
-        registers[ISR] = registers.get(ISR, 0) | (flag << shift)
+        if flag:
+            set_flags(flag << shift)
 
     def complete_half(flag):
         count = reload_count[CNDTR2] // 2
@@ -194,7 +211,9 @@ if request.IsInit:
             offset = 4 * k
             bus.WriteDoubleWord(start + offset, registers[INPUT + offset])
         registers[CNDTR2] = count if flag == HT else reload_count[CNDTR2]
-        registers[ISR] = registers.get(ISR, 0) | flag
+        set_flags(flag)
+
+    update_irq()
 elif request.IsWrite:
     offset = request.Offset
     value = request.Value
@@ -207,22 +226,29 @@ elif request.IsWrite:
                 # Ошибка DMA сбрасывает EN аппаратно. CNDTR2 остаётся
                 # прежним: ошибочный перенос не записал слово в SRAM.
                 registers[CCR2] &= ~EN
-                registers[ISR] = registers.get(ISR, 0) | TE
                 late_tc = False
+                set_flags(TE)
             else:
                 late_tc = bool(value & LATE_TC)
                 complete_half(value & (HT | TC))
+    elif offset == IRQ_LINE:
+        # Сценарий с ручными паузами между IRQ может отсоединить линию.
+        irq_connected = bool(value)
+        update_irq()
     else:
         registers[offset] = value
         if offset == IFCR:
             # W1C для обоих каналов, включая групповой сброс при настройке.
             clear = value | (0x0f if value & 1 else 0) | (0xf0 if value & 0x10 else 0)
             registers[ISR] = registers.get(ISR, 0) & ~clear
+            update_irq()
+        elif offset == CCR2:
+            update_irq()
         elif offset in reload_count and not registers.get(offset - 4, 0) & EN:
             reload_count[offset] = value
 elif request.IsRead:
     offset = request.Offset
-    request.Value = registers.get(offset, 0)
+    request.Value = int(irq_level) if offset == IRQ_LINE else registers.get(offset, 0)
     if offset == ISR and late_tc:
         # Возвращаем HT. К записи IFCR DMA уже завершил вторую половину.
         late_tc = False

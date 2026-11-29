@@ -51,7 +51,7 @@ def mc_run_oled_recovery(screen_addr, screen_size, status_mode, phase_mode):
     def complete_half(flag):
         bus.WriteDoubleWord(DMA_INJECT, flag)
         require(bus.ReadDoubleWord(DMA1_ISR) == flag, "DMA не выставил флаг")
-        dma_irq(machine, flag)
+        service_dma_irq(bus, flag)
 
     def retry_delay(index, stage):
         require(read(COUNT) > index, stage + ": прошивка не подтвердила NACK")
