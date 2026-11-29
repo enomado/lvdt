@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Проверяет пословную работу TIM6, DAC и ADC и смену PGA на штатном ELF."""
 import argparse
-from math import pi, sin
 import os
 from pathlib import Path
-import struct
 import subprocess
 
-from run_dma_loss import GDB_FRAMES, GDB_LAYOUT, build_lvdt, capture_adc, check_replay, decode_frame_dumps
+from run_dma_loss import (
+    GDB_FRAMES, GDB_LAYOUT, build_lvdt, capture_adc, check_replay, decode_frame_dumps, project_period,
+)
 
 
 def run_renode(renode, here, elf, scenario, arguments, prefix, dependencies=()):
@@ -34,31 +34,6 @@ def run_renode(renode, here, elf, scenario, arguments, prefix, dependencies=()):
         print("\n".join(line for line in lines if not line.startswith(prefix + " ADC BLOCK ")))
         raise SystemExit(f"Сценарий {scenario} в Renode не прошёл")
     return passed[0], lines
-
-
-def project_period(data):
-    words = list(struct.iter_unpack("<HH", bytes.fromhex(data)))
-    length = 128
-    if len(words) != length:
-        raise SystemExit(f"Ожидалось {length} пар ADC, получено {len(words)}")
-    sine = [round(2047 * sin(2 * pi * k / length)) for k in range(length)]
-    cosine = sine[length // 4:] + sine[:length // 4]
-    sample = {}
-    for name, raw in zip(("a", "b"), zip(*words)):
-        centered = [value - 2048 for value in raw]
-        # Все 64 блока чистого окна повторяют этот период. Усреднение
-        # сохраняет I/Q и суммы, а число касаний рельсов складывается.
-        sample[name] = {
-            "i": sum(x * s for x, s in zip(centered, sine)),
-            "q": sum(x * c for x, c in zip(centered, cosine)),
-        }
-        sample[f"stats_{name}"] = {
-            "abs_sum": sum(map(abs, centered)),
-            "sq_sum": sum(x * x for x in centered),
-            "sat_count": 64 * sum(x <= 2 or x >= 4093 for x in raw),
-            "peak_abs": max(map(abs, centered)),
-        }
-    return sample
 
 
 def main():

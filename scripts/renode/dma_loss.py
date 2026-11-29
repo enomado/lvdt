@@ -23,6 +23,7 @@ LATE_TC = 1 << 8
 EN = 1
 TC, HT, TE = 0x20, 0x40, 0x80
 IRQ = 16 + 12  # Номер исключения Cortex-M для DMA1_CH2.
+NVIC_ISER0, NVIC_ICER0 = 0xe000e100, 0xe000e180
 NVIC_ISPR0, IRQ12_BIT = 0xe000e200, 1 << 12
 
 OPAMP_CSR = (0x40010300, 0x40010304)
@@ -76,8 +77,9 @@ SINE = [sin(2 * pi * k / BLOCK_LEN) for k in range(BLOCK_LEN)]
 REFERENCE = [int(round(2047 * value)) for value in SINE]
 
 
-def stage_period(bus, amplitudes):
-    a, b = ([int(round(amplitude * value)) for value in SINE] for amplitude in amplitudes)
+def stage_period(bus, amplitudes, phase_samples=0):
+    wave = SINE[phase_samples:] + SINE[:phase_samples]
+    a, b = ([int(round(amplitude * value)) for value in wave] for amplitude in amplitudes)
     for k, (delta_a, delta_b) in enumerate(zip(a, b)):
         word = (2048 + delta_a) | ((2048 + delta_b) << 16)
         bus.WriteDoubleWord(DMA_INPUT + 4 * k, word)
@@ -278,6 +280,10 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
     def csr_writes():
         return tuple(bus.ReadDoubleWord(address) for address in OPAMP_CSR_WRITES)
 
+    def record_adc(label, block, entry):
+        a, b = pga_gains(entry.csrs)
+        print("{} ADC BLOCK {} {} {} {}".format(label, block, a, b, entry.adc))
+
     def stage_inputs(input_peaks):
         # Уровни на входе выражены в отсчётах при единичном усилении.
         # Каждая форма масштабируется по только что прочитанной паре CSR.
@@ -333,15 +339,11 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
                 and all(csr & OPAMP_ROUTE_MASK == OPAMP_ADC_PGA for csr in initial_csrs),
                 "неверная начальная настройка OPAMP1/2 CSR: {}".format(initial_csrs))
 
-        def record_adc(block, entry):
-            a, b = pga_gains(entry.csrs)
-            print("{} ADC BLOCK {} {} {} {}".format(label, block, a, b, entry.adc))
-
         def accept_block(block):
             flag = HT if block % 2 else TC
             entry = complete_half(flag)
             if lost_blocks:
-                record_adc(block, entry)
+                record_adc(label, block, entry)
 
         steady_peaks = (180, 100)
         expected_ratio = float(steady_peaks[1] - steady_peaks[0]) / sum(steady_peaks)
@@ -379,7 +381,7 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
                 ht, tc = service_late_tc(first if block == lost_blocks[0] else None)
                 require(ht.csrs == tc.csrs == raised_csrs and ht.adc != tc.adc,
                         "поздний TC: неверная пара CSR или снимок половины кольца")
-                record_adc(block + 1, tc)
+                record_adc(label, block + 1, tc)
                 stage_inputs(transition_peaks)
             elif block - 1 not in lost_blocks:
                 accept_block(block)
@@ -392,10 +394,65 @@ def run_dma_loss(layout, rtt_addr, stop_frame):
                     frame(first, weak_i[0])
         record_frame(prefix, next_frame, next_frame - len(lost_blocks), fresh_i, raised_gains, expected_ratio)
 
+    def run_delayed_irq():
+        label = "LVDT DMA DELAY"
+        monitor.Parse("machine Reset")
+        boot(bus)
+        csrs = read_csrs()
+        gains = pga_gains(csrs)
+        require(gains == (2, 2), "неверная начальная пара PGA")
+        old_i = stage_period(bus, (1024, 768))
+        before_delay = first + 8
+        for block in range(1, before_delay + 1):
+            if block == first + 1:
+                stage_period(bus, (-1024, -768))
+            entry = complete_half(HT if block % 2 else TC)
+            record_adc(label, block, entry)
+            if block < first:
+                no_frame("до первого кадра, блок {}".format(block))
+            elif block == first:
+                record_frame(label + " FRAME", block, first, old_i, gains, -1.0 / 7)
+            else:
+                frame(first, old_i[0])
+
+        require(read(NVIC_ISER0) & IRQ12_BIT, "IRQ12 не разрешён перед задержкой")
+        bus.WriteDoubleWord(NVIC_ICER0, IRQ12_BIT)
+        require(not read(NVIC_ISER0) & IRQ12_BIT, "IRQ12 не замаскирован")
+        for flag, pending, remaining in ((HT, HT, BLOCK_LEN), (TC, HT | TC, 2 * BLOCK_LEN)):
+            bus.WriteDoubleWord(DMA_INJECT, flag)
+            run_for("0.0004")
+            require(not entries and not writes, "IRQ12 обслужен при снятом разрешении NVIC")
+            require((read(DMA1_ISR), read(DMA_IRQ_LINE), read(DMA1_CNDTR2)) == (pending, 1, remaining),
+                    "при маске IRQ12 не завершён перенос для флага {:#x}".format(flag))
+            frame(first, old_i[0])
+
+        bus.WriteDoubleWord(NVIC_ISER0, IRQ12_BIT)
+        (entry,) = observe_irqs((HT | TC,), ((1, HT | TC),))
+        require(entry.latest == first and entry.remaining == 2 * BLOCK_LEN,
+                "неверное состояние на первом входе с HT|TC")
+        require(read(DMA1_CCR2) == entry.ccr and entry.ccr & EN, "DMA изменён после HT|TC")
+        no_frame("после первого IRQ12 с HT|TC")
+
+        last_lost = before_delay + 2
+        recovery_end = last_lost + QUARANTINE + WINDOW
+        # Частичное окно и карантин несут сигнал с другими I/Q.
+        for block in range(last_lost + 1, recovery_end + 1):
+            if block == last_lost + 1:
+                stage_period(bus, (1200, 500), phase_samples=32)
+            elif block == last_lost + QUARANTINE + 1:
+                fresh_i = stage_period(bus, (768, 1280), phase_samples=12)
+            entry = complete_half(HT if block % 2 else TC)
+            record_adc(label, block, entry)
+            if block < recovery_end:
+                no_frame("после HT|TC, блок {}".format(block))
+        record_frame(label + " FRAME", recovery_end, recovery_end - 2, fresh_i, gains, 0.25)
+        require(read_csrs() == csrs and csr_writes() == (1, 1), "PGA изменился при задержке IRQ12")
+
     capture_ring = True
     run_pga_scenario("LVDT PGA")
     run_pga_scenario("LVDT PGA REPLAY", (first + 1,))
     run_pga_scenario("LVDT PGA REPEAT", (first + 1, first + 3))
+    run_delayed_irq()
 
 
 def mc_run_dma_loss(layout, rtt, stop_frame):

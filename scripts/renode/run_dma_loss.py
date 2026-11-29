@@ -2,6 +2,7 @@
 """Проверяет DMA и PGA штатного ARM ELF в Renode и сверяет захват с adc-replay."""
 import argparse
 import json
+from math import pi, sin
 import os
 from pathlib import Path
 import struct
@@ -151,24 +152,59 @@ def capture_adc(blocks, missing_blocks, last_block):
     return bytes(capture)
 
 
+def project_period(data):
+    words = list(struct.iter_unpack("<HH", bytes.fromhex(data)))
+    length = 128
+    if len(words) != length:
+        raise SystemExit(f"Ожидалось {length} пар ADC, получено {len(words)}")
+    sine = [round(2047 * sin(2 * pi * k / length)) for k in range(length)]
+    cosine = sine[length // 4:] + sine[:length // 4]
+    sample = {}
+    for name, raw in zip(("a", "b"), zip(*words)):
+        centered = [value - 2048 for value in raw]
+        # Все 64 блока чистого окна повторяют этот период. Усреднение
+        # сохраняет I/Q и суммы, а число касаний рельсов складывается.
+        sample[name] = {
+            "i": sum(x * s for x, s in zip(centered, sine)),
+            "q": sum(x * c for x, c in zip(centered, cosine)),
+        }
+        sample[f"stats_{name}"] = {
+            "abs_sum": sum(map(abs, centered)),
+            "sq_sum": sum(x * x for x in centered),
+            "sat_count": 64 * sum(x <= 2 or x >= 4093 for x in raw),
+            "peak_abs": max(map(abs, centered)),
+        }
+    return sample
+
+
 def check_replay(host, capture, missing_blocks, frames):
     output = subprocess.check_output(
         [host, "adc-replay", "separate", "--block-gains", "-"], input=capture, timeout=30,
     ).decode()
     lines = [line.partition(" inter_period_a=")[0].partition(" excitation=")[0]
              for line in output.splitlines()]
-    gaps = [f"unavailable reason=Gap first_missing={block} missing=1" for block in missing_blocks]
-    expected = [frames[0], *gaps, *frames[1:]]
+    ranges = []
+    for block in missing_blocks:
+        if ranges and ranges[-1].stop == block:
+            ranges[-1] = range(ranges[-1].start, block + 1)
+        else:
+            ranges.append(range(block, block + 1))
+    gaps = [(gap.start, f"unavailable reason=Gap first_missing={gap.start} missing={len(gap)}")
+            for gap in ranges]
+    timeline = [(int(frame.split()[1].removeprefix("block=")), frame) for frame in frames]
+    expected = [line for _, line in sorted(timeline + gaps)]
     if lines != expected:
         raise SystemExit("adc-replay разошёлся с latest штатного ELF\n"
                          + "\n".join(expected) + "\nФактический вывод\n" + output)
-    return "; ".join(gaps)
+    return "; ".join(line for _, line in gaps)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--capture", type=Path,
                         help="сохранить захват с двумя потерями в формате --block-gains")
+    parser.add_argument("--capture-delayed", type=Path,
+                        help="сохранить захват с задержкой IRQ12 в формате --block-gains")
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     root = here.parents[1]
@@ -207,18 +243,25 @@ def main():
     passed = records(dma_pass)
     lap_dumps = records("LVDT DMA LAP FRAME ")
     dumps = records("LVDT PGA FRAME ")
+    delayed = "LVDT DMA DELAY"
     replay_scenarios = (
-        ("LVDT PGA REPLAY", (67,), 133),
-        ("LVDT PGA REPEAT", (67, 69), 135),
+        ("LVDT PGA REPLAY", (67,), 133, None),
+        ("LVDT PGA REPEAT", (67, 69), 135, args.capture),
+        (delayed, (75, 76), 142, args.capture_delayed),
     )
-    replay_dumps = [records(label + " FRAME ") for label, _, _ in replay_scenarios]
+    replay_dumps = [records(label + " FRAME ") for label, _, _, _ in replay_scenarios]
     if (result.returncode or len(passed) != 1 or len(lap_dumps) != 1
             or len(dumps) != 2 or any(len(group) != 2 for group in replay_dumps)
             or any("LVDT DMA LOSS FAIL" in line for line in lines)):
         print("\n".join(line for line in lines if " ADC BLOCK " not in line))
         raise SystemExit("Сценарий ADC/DMA в Renode не прошёл")
     frames = decode_frame_dumps(lap_dumps + dumps + [dump for group in replay_dumps for dump in group])
-    check_frames = f"frames = {frames!r}\nexpected_samples = {{}}\n" + GDB_FRAMES
+    adc_records = {label: records(label + " ADC BLOCK ") for label, _, _, _ in replay_scenarios}
+    fresh_periods = {record.rsplit(maxsplit=1)[-1] for record in adc_records[delayed][-64:]}
+    if len(fresh_periods) != 1:
+        raise SystemExit("После задержки IRQ12 ожидалось окно из одинаковых свежих периодов")
+    samples = {142: project_period(fresh_periods.pop())}
+    check_frames = f"frames = {frames!r}\nexpected_samples = {samples!r}\n" + GDB_FRAMES
     checked = subprocess.check_output([
         *debugger, "-ex", "set language rust",
         "-ex", f"python exec({check_frames!r})",
@@ -228,13 +271,13 @@ def main():
     print(f"LVDT PGA PASS ({checked[1]} -> {checked[2]})")
 
     host = build_lvdt(root, "host-tuple")
-    for index, (label, missing_blocks, last_block) in enumerate(replay_scenarios):
-        capture = capture_adc(records(label + " ADC BLOCK "), missing_blocks, last_block)
+    for index, (label, missing_blocks, last_block, capture_path) in enumerate(replay_scenarios):
+        capture = capture_adc(adc_records[label], missing_blocks, last_block)
         start = 3 + 2 * index  # Перед сценариями захвата декодированы кадр LAP и два PGA.
         replay_frames = checked[start:start + 2]
         gaps = check_replay(host, capture, missing_blocks, replay_frames)
-        if args.capture is not None and len(missing_blocks) == 2:
-            args.capture.write_bytes(capture)
+        if capture_path is not None:
+            capture_path.write_bytes(capture)
         print(f"{label} PASS ({gaps}; {replay_frames[-1]})")
 
 
