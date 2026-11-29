@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use lvdt::firmware::{
     Firmware,
+    MidpointProfile,
     ReadoutFrame,
     ReadoutMode,
     SMOOTHING_BLOCKS,
@@ -86,6 +87,7 @@ mod coupled;
 use board::BoardPga;
 use coupled::{
     ReadoutSetup,
+    TravelPass,
     TravelPoint,
     travel_points,
 };
@@ -100,6 +102,20 @@ mod generated {
 
     use lvdt::mechanical_scale;
     include!("data/mechanical_bench_midpoint.rs");
+}
+
+/// Profile and scale of the two-approach bench on `travel-passes`: the
+/// material memory gives the model another off-null phase.
+mod generated_passes {
+    use lvdt::{
+        firmware,
+        measurement,
+        pga,
+    };
+    include!("data/midpoint_passes_profile.rs");
+
+    use lvdt::mechanical_scale;
+    include!("data/mechanical_passes_midpoint.rs");
 }
 
 const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
@@ -225,9 +241,9 @@ struct Board {
 }
 
 impl Board {
-    /// Board flashed with the bench profile and the mechanical scale
-    /// `mechanical`, which its lines `M` carry.
-    fn new(inputs: [Input; 2], mechanical: Option<MechanicalScale>) -> Self {
+    /// Board flashed with the bench profile `profile` and the mechanical
+    /// scale `mechanical`, which its lines `M` carry.
+    fn new(inputs: [Input; 2], profile: MidpointProfile, mechanical: Option<MechanicalScale>) -> Self {
         // The queues and the link live as long as the test process, like
         // the board's statics.
         let link: &'static StreamLink = Box::leak(Box::new(StreamLink::new()));
@@ -240,7 +256,7 @@ impl Board {
         link.set_open(true);
         Self {
             inputs,
-            firmware: Firmware::new(SMOOTHING_BLOCKS, generated::midpoint_profile()),
+            firmware: Firmware::new(SMOOTHING_BLOCKS, Some(profile)),
             // `pga::configure` starts both stages at ×2.
             pga: BoardPga(PgaGain::X2, PgaGain::X2),
             in_flight: None,
@@ -333,8 +349,12 @@ type Frame = (usize, u32, ReadoutFrame);
 
 /// The bench run: the core stands `PLATEAU_BLOCKS` periods on every point
 /// of `travel` in order.
-fn run_board(travel: &[TravelPoint], mechanical: Option<MechanicalScale>) -> (Board, Vec<Frame>) {
-    let mut board = Board::new(front_end(&travel[0].setup), mechanical);
+fn run_board(
+    travel: &[TravelPoint],
+    profile: MidpointProfile,
+    mechanical: Option<MechanicalScale>,
+) -> (Board, Vec<Frame>) {
+    let mut board = Board::new(front_end(&travel[0].setup), profile, mechanical);
     let mut frames = Vec::new();
     for (plateau, point) in travel.iter().enumerate() {
         for _ in 0..PLATEAU_BLOCKS {
@@ -454,7 +474,7 @@ fn bench_profile_from_coupled_model_runs_board_and_capture() {
 
     // 2. The core stands on every travel position of the model, up the
     // travel through the differential null.
-    let (board, frames) = run_board(&travel, None);
+    let (board, frames) = run_board(&travel, generated::midpoint_profile().unwrap(), None);
     let plateau_of = |block: u32| travel[((block - 1) / PLATEAU_BLOCKS) as usize].position_um;
     let steps: Vec<_> = board
         .steps
@@ -667,7 +687,7 @@ fn bench_profile_from_coupled_model_runs_board_and_capture() {
     // again. Its windows, AGC and stream are those of the first run; the
     // capture with the same files finds the board's position in every line.
     let scale = generated::mechanical_calibration().unwrap();
-    let (calibrated, located) = run_board(&travel, Some(scale));
+    let (calibrated, located) = run_board(&travel, generated::midpoint_profile().unwrap(), Some(scale));
     assert!(calibrated.recording == board.recording);
     let captured = capture_from_port(
         &[
@@ -729,4 +749,275 @@ fn bench_profile_from_coupled_model_runs_board_and_capture() {
     );
     assert!(worst[1] <= check_error + 1e-6, "{worst:?} {summary}");
     assert!(worst[0] <= worst[1], "{worst:?}");
+}
+
+/// Committed generator output `tests/data/{name}`. A stale file fails the
+/// test, and the new text lands in the target's test directory to be copied.
+fn assert_generated(name: &str, generated: &str, committed: &str) {
+    if generated != committed {
+        let fresh = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::write(&fresh, generated).unwrap();
+        panic!(
+            "tests/data/{name} отстал от генератора, новый текст: {}",
+            fresh.display()
+        );
+    }
+}
+
+/// Backlash of the core on the down pass of the two-approach bench, µm.
+const BACKLASH_UM: f64 = 2.;
+/// Control error of the same history without backlash and without the
+/// board's PGA: the Midpoint column of
+/// `one_calibration_reads_both_travel_directions_of_pinned_core_alike`
+/// in docs/MECHANICAL.md, «Подход с двух сторон». The quintic misses the
+/// knee near −62 µm alike here; the board differs only by the ADC
+/// quantization at the stages its AGC chose.
+const PASSES_CHECK_ERROR_UM: f64 = 0.213;
+/// How far the board's control error may stray from it by quantization.
+const QUANTIZATION_UM: f64 = 0.01;
+
+/// The bench of docs/BENCH.md approached from both sides. The core rises
+/// over the 14 plateaus of `travel-passes` and comes back down standing
+/// `BACKLASH_UM` above each one, the material state carried throughout.
+/// The scale fit on the rising pass reads the true core position on both:
+/// the report's `up_minus_down_um` is −B within the scale error, and it is
+/// the difference of the board's own readings on the two approaches.
+#[test]
+fn bench_two_approaches_read_the_backlash_of_the_core() {
+    let backlash = BACKLASH_UM.to_string();
+    let travel: Vec<_> = travel_points(&["travel-passes", "--backlash-um", &backlash])
+        .into_iter()
+        .filter(|p| p.setup.mode == ReadoutMode::Midpoint)
+        .collect();
+    assert_eq!(travel.len(), 28);
+    let setup = &travel[0].setup;
+    let directory = std::env::temp_dir().join(format!("lvdt-bench-passes-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let temp = TempDirectory(directory);
+    let path = |name: &str| temp.0.join(name);
+
+    // 1. The bench numbers of this history give its own firmware profile.
+    let bench = measurements(setup, &front_end(setup));
+    fs::write(path("bench.txt"), &bench).unwrap();
+    let generated = midpoint_profile(&path("bench.txt"));
+    assert!(generated.status.success(), "{generated:?}");
+    assert_generated(
+        "midpoint_passes_profile.rs",
+        &String::from_utf8(generated.stdout).unwrap(),
+        include_str!("data/midpoint_passes_profile.rs"),
+    );
+
+    // 2. The board reads every settled window as the model projects it, and
+    // the capture recomputes all its lines and AGC decisions.
+    let (board, frames) = run_board(&travel, generated_passes::midpoint_profile().unwrap(), None);
+    let mut worst: f64 = 0.;
+    for (plateau, block, frame) in &frames {
+        if !settled_window(&board, *block) || frame.reading.is_err() {
+            continue;
+        }
+        let point = &travel[*plateau];
+        let [mi, mq] = ratios(frame);
+        worst = worst.max((mi - point.expected).hypot(mq - point.quadrature));
+    }
+    eprintln!("{} frames, worst MI/MQ error {worst:.3e}", frames.len());
+    assert!(worst < READING_ERROR, "{worst}");
+    let blocks = board.number as usize;
+    let bench_path = path("bench.txt");
+    let profile_args: [&std::ffi::OsStr; 3] =
+        ["midpoint".as_ref(), "--profile".as_ref(), bench_path.as_os_str()];
+    let captured = capture_from_port(&profile_args, blocks, &board.wire, &path("capture.adc"));
+    assert!(captured.status.success(), "{captured:?}");
+    let check = String::from_utf8(captured.stderr).unwrap();
+    assert!(
+        check.contains(&format!(
+            "board_lines matched={0} mismatched=0 unmatched=0 positions=0 other_axis=0 without_position={0}\n\
+             board_agc matched={0} steps={1} mismatched=0 unmatched=0 unresolved=0\n",
+            frames.len(),
+            board.steps.len(),
+        )),
+        "{check}"
+    );
+
+    // 3. Plateaus from the recording, the longest piece of each. The plan
+    // names the plateau coordinate on both passes, as the bench operator
+    // does; the rising pass fits the table and every other plateau checks.
+    let profiled = |command: &str| {
+        let mut command_line = Command::new(env!("CARGO_BIN_EXE_lvdt"));
+        command_line
+            .args([command, "midpoint", "--profile"])
+            .arg(path("bench.txt"));
+        command_line
+    };
+    let draft = profiled("mechanical-points")
+        .args(["--find-plateaus", "--max-spread", MAX_SPREAD, "--block-gains"])
+        .arg(path("capture.adc"))
+        .output()
+        .unwrap();
+    assert!(draft.status.success(), "{draft:?}");
+    let draft = String::from_utf8(draft.stdout).unwrap();
+    let mut pieces: BTreeMap<usize, [u32; 2]> = BTreeMap::new();
+    for line in draft.lines().skip(1).filter(|l| !l.starts_with('#')) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let piece: [u32; 2] = [fields[2].parse().unwrap(), fields[3].parse().unwrap()];
+        let plateau = ((piece[0] - 1) / PLATEAU_BLOCKS) as usize;
+        assert_eq!(plateau, ((piece[1] - 1) / PLATEAU_BLOCKS) as usize, "{line}");
+        let longest = pieces.entry(plateau).or_insert(piece);
+        if piece[1] - piece[0] > longest[1] - longest[0] {
+            *longest = piece;
+        }
+    }
+    assert_eq!(pieces.len(), travel.len(), "{draft}");
+    let mut plan = String::from("lvdt-plateaus-v1 degree=5\n");
+    for (&plateau, [first, last]) in &pieces {
+        let point = &travel[plateau];
+        let (approach, role) = match point.pass {
+            TravelPass::Up if point.fit => ("up", "fit"),
+            TravelPass::Up => ("up", "check"),
+            _ => ("down", "check"),
+        };
+        plan.push_str(&format!(
+            "{} {approach} {first} {last} {role}\n",
+            point.plateau_um
+        ));
+    }
+    fs::write(path("plateaus.txt"), &plan).unwrap();
+    let points = profiled("mechanical-points")
+        .arg("--plateaus")
+        .arg(path("plateaus.txt"))
+        .args(["--max-spread", MAX_SPREAD, "--block-gains"])
+        .arg(path("capture.adc"))
+        .arg(path("travel.txt"))
+        .output()
+        .unwrap();
+    assert!(points.status.success(), "{points:?}");
+    let report = String::from_utf8(points.stdout).unwrap();
+    eprintln!("{plan}{report}");
+
+    // 4. The scale of the rising pass, committed, goes into the board, and
+    // the capture finds the board's position in every line.
+    let rust = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["mechanical-calibration", "--rust"])
+        .arg(path("travel.txt"))
+        .output()
+        .unwrap();
+    assert!(rust.status.success(), "{rust:?}");
+    assert_generated(
+        "mechanical_passes_midpoint.rs",
+        &String::from_utf8(rust.stdout).unwrap(),
+        include_str!("data/mechanical_passes_midpoint.rs"),
+    );
+    let scale = generated_passes::mechanical_calibration().unwrap();
+    let (calibrated, located) = run_board(
+        &travel,
+        generated_passes::midpoint_profile().unwrap(),
+        Some(scale),
+    );
+    assert!(calibrated.recording == board.recording);
+    let mut mechanical_args = profile_args.to_vec();
+    let table = path("travel.txt");
+    mechanical_args.extend(["--mechanical".as_ref(), table.as_os_str()]);
+    let captured = capture_from_port(
+        &mechanical_args,
+        blocks,
+        &calibrated.wire,
+        &path("calibrated.adc"),
+    );
+    assert!(captured.status.success(), "{captured:?}");
+    let check = String::from_utf8(captured.stderr).unwrap();
+    assert!(
+        check.contains(&format!(
+            "board_lines matched={0} mismatched=0 unmatched=0 positions={0} other_axis=0 without_position=0\n",
+            located.len(),
+        )),
+        "{check}"
+    );
+    let host: Vec<(u32, String)> = String::from_utf8(captured.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let position = line
+                .split_whitespace()
+                .find(|f| f.starts_with("position_um=") || f.starts_with("position_unavailable="))?;
+            Some((field(line, "block=") as u32, position.to_owned()))
+        })
+        .collect();
+    let live: Vec<(u32, String)> = located
+        .iter()
+        .filter(|(_, _, frame)| frame.reading.is_ok())
+        .map(|(_, block, frame)| (*block, line_position(frame, &scale)))
+        .collect();
+    assert_eq!(live, host);
+
+    // 5. The rising checks of the report miss the core as in the history
+    // without backlash. The board reads where the core stood on both passes
+    // within that error. The down plateau at +70 µm leaves the core above
+    // the table: no position there.
+    let check_error = report
+        .lines()
+        .filter(|line| {
+            line.starts_with("plateau ") && line.contains(" approach=up ") && line.contains(" role=check ")
+        })
+        .map(|line| field(line, "error_um=").abs())
+        .fold(0f64, f64::max);
+    eprintln!("rising check error {check_error:.4} µm, without backlash and PGA {PASSES_CHECK_ERROR_UM} µm");
+    assert!(
+        (check_error - PASSES_CHECK_ERROR_UM).abs() < QUANTIZATION_UM,
+        "{check_error}"
+    );
+    let mut readings: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
+    for (plateau, block, frame) in &located {
+        if settled_window(&calibrated, *block) {
+            if let Ok(x) = frame.position(&scale) {
+                readings.entry(*plateau).or_default().push(x.0);
+            }
+        }
+    }
+    let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+    let mut worst = 0f64;
+    for (plateau, point) in travel.iter().enumerate() {
+        match readings.get(&plateau) {
+            Some(values) => {
+                for x in values {
+                    worst = worst.max((x - point.position_um).abs());
+                }
+            }
+            None => {
+                assert!(
+                    point.pass == TravelPass::Down && point.plateau_um == 70.,
+                    "{} µm {:?}: no settled position",
+                    point.position_um,
+                    point.pass
+                )
+            }
+        }
+    }
+    eprintln!("worst board reading against the core {worst:.4} µm");
+    assert!(worst <= check_error, "{worst}");
+
+    // 6. The report's two-way difference is the board's and the backlash.
+    let mut compared = 0;
+    for line in report
+        .lines()
+        .filter(|line| line.starts_with("approach position_um="))
+    {
+        let x = field(line, "position_um=");
+        let up = travel
+            .iter()
+            .position(|p| p.pass == TravelPass::Up && p.plateau_um == x)
+            .unwrap();
+        let down = travel
+            .iter()
+            .position(|p| p.pass == TravelPass::Down && p.plateau_um == x)
+            .unwrap();
+        if x == 70. {
+            assert!(line.ends_with(" up_minus_down=OutsideCalibration"), "{line}");
+            continue;
+        }
+        let difference = field(line, "up_minus_down_um=");
+        let board = mean(&readings[&up]) - mean(&readings[&down]);
+        assert!((difference - board).abs() < 0.005, "{line}: board {board:+.6}");
+        assert!((difference + BACKLASH_UM).abs() <= 2. * check_error, "{line}");
+        compared += 1;
+    }
+    assert_eq!(compared, 13, "{report}");
 }
