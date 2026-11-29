@@ -15,10 +15,13 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
+use lvdt::agc::Agc;
 use lvdt::firmware::{
     Firmware,
+    ReadoutFrame,
     SMOOTHING_BLOCKS,
 };
+use lvdt::pga::PgaGain;
 use lvdt::usb_cdc::stream::{
     ADC_RECORD_BYTES,
     LINE_BYTES,
@@ -109,11 +112,22 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
         )
         .into());
     }
-    if let Some(check) = check.filter(|check| check.mismatched > 0) {
+    let Some(check) = check else {
+        return Ok(());
+    };
+    if check.mismatched > 0 {
         return Err(format!(
             "строки M платы расходятся с пересчётом хоста в {} из {} сопоставленных",
             check.mismatched,
             check.matched + check.mismatched
+        )
+        .into());
+    }
+    if check.agc.mismatched > 0 {
+        return Err(format!(
+            "решения AGC платы расходятся с пересчётом хоста после {} из {} сопоставленных окон",
+            check.agc.mismatched,
+            check.agc.matched + check.agc.mismatched
         )
         .into());
     }
@@ -180,6 +194,143 @@ struct LineCheck {
     other_axis:       usize,
     without_position: usize,
     examples:         Vec<String>,
+    agc:              AgcCheck,
+}
+
+/// The board's AGC decisions against the host's for the same windows.
+///
+/// After a window the board's AGC writes the next PGA pair; the capture
+/// marks the two quarantined records `N+1`, `N+2` mixed and stores the new
+/// pair in their headers, see `stream::Capture::gain_changed`. So the
+/// headers of `N+1 ..= N+3` show the decision: the new pair with the mixed
+/// mark on the first two, or the window's pair unmarked.
+#[derive(Default)]
+struct AgcCheck {
+    matched:    usize,
+    /// Matched windows whose decision changed the pair.
+    steps:      usize,
+    mismatched: usize,
+    /// The window is not compared: its line is not matched or reads the
+    /// other mode, or the recording lacks a record of `N+1 ..= N+3`.
+    unmatched:  usize,
+    /// The AGC lockout of the window is unknown and decides the pair:
+    /// no line of the board's previous window, or no records after it.
+    unresolved: usize,
+    examples:   Vec<String>,
+}
+
+/// The line of the board's window before the current one.
+struct PreviousWindow {
+    block:   BlockNumber,
+    /// PGA channels its AGC decision changed, from the recording; None
+    /// when the records are missing or the board read the other mode.
+    changed: Option<(bool, bool)>,
+}
+
+impl PreviousWindow {
+    /// AGC state at the start of the window ending at `block`. Windows take
+    /// `SMOOTHING_BLOCKS` blocks, so a window ending less than two of them
+    /// later has no board window in between, whatever losses restarted it.
+    fn state_before(&self, block: BlockNumber) -> Option<Agc> {
+        let distance = block.0.checked_sub(self.block.0)?;
+        (SMOOTHING_BLOCKS..2 * SMOOTHING_BLOCKS)
+            .contains(&distance)
+            .then_some(self.changed?)
+            .map(Agc::after_window)
+    }
+}
+
+/// Every AGC state a window can start in: one window of lockout per channel.
+const AGC_STATES: [(bool, bool); 4] = [(false, false), (true, false), (false, true), (true, true)];
+
+/// Headers of the records after a window: pair and mixed mark.
+type NextHeaders = [((PgaGain, PgaGain), bool); 3];
+
+/// Headers of `block + 1 ..= block + 3`, when all three are recorded.
+fn next_headers(blocks: &[RecordedBlock], block: BlockNumber) -> Option<NextHeaders> {
+    let end = blocks.binary_search_by_key(&block, |b| b.number).ok()?;
+    let next = blocks.get(end + 1..end + 4)?;
+    let consecutive = (1..)
+        .zip(next)
+        .all(|(offset, record)| block.0.checked_add(offset) == Some(record.number.0));
+    consecutive.then(|| core::array::from_fn(|k| (next[k].gains, next[k].mixed)))
+}
+
+/// Headers the capture writes after a window that acquired at `window`
+/// and left the AGC at `next`.
+fn expected_headers(window: (PgaGain, PgaGain), next: (PgaGain, PgaGain)) -> NextHeaders {
+    let step = next != window;
+    [(next, step), (next, step), (next, false)]
+}
+
+fn format_headers(headers: &NextHeaders) -> String {
+    headers
+        .iter()
+        .map(|((a, b), mixed)| format!("{}/{}{}", a.as_num(), b.as_num(), if *mixed { "m" } else { "" }))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+impl AgcCheck {
+    /// Compares the decision after one window that the host recomputed as
+    /// the board's line shows it. With an unknown `state` the decision
+    /// compares when every possible lockout gives the same pair.
+    fn compare(
+        &mut self,
+        firmware: &Firmware,
+        frame: &ReadoutFrame,
+        block: BlockNumber,
+        state: Option<Agc>,
+        recorded: Option<NextHeaders>,
+    ) {
+        let Some(recorded) = recorded else {
+            self.unmatched += 1;
+            return;
+        };
+        let window = (frame.window.gain_a, frame.window.gain_b);
+        let mut predictions = match state {
+            Some(state) => vec![firmware.next_gains(state, frame)],
+            None => {
+                AGC_STATES
+                    .map(|changed| firmware.next_gains(Agc::after_window(changed), frame))
+                    .to_vec()
+            }
+        };
+        predictions.dedup();
+        let [next] = predictions[..] else {
+            self.unresolved += 1;
+            return;
+        };
+        let expected = expected_headers(window, next);
+        if expected == recorded {
+            self.matched += 1;
+            self.steps += usize::from(next != window);
+        } else {
+            self.mismatched += 1;
+            if self.examples.len() < MISMATCH_EXAMPLES {
+                self.examples.push(format!(
+                    "agc_mismatch block={} window={}/{} predicted={} recorded={}",
+                    block.0,
+                    window.0.as_num(),
+                    window.1.as_num(),
+                    format_headers(&expected),
+                    format_headers(&recorded),
+                ));
+            }
+        }
+    }
+
+    fn write(&self, mut diagnostics: impl Write) -> io::Result<()> {
+        writeln!(
+            diagnostics,
+            "board_agc matched={} steps={} mismatched={} unmatched={} unresolved={}",
+            self.matched, self.steps, self.mismatched, self.unmatched, self.unresolved,
+        )?;
+        for example in &self.examples {
+            writeln!(diagnostics, "{example}")?;
+        }
+        Ok(())
+    }
 }
 
 impl LineCheck {
@@ -187,6 +338,10 @@ impl LineCheck {
     /// see `usb_cdc::format_sample`. The host recomputes it with the line's
     /// `seq`, formats the line like the board and compares the text: the
     /// A/B fields always, the position when both sides have one.
+    ///
+    /// The AGC decision after a window compares when the A/B fields match:
+    /// then the host holds the board's window. The lockout it starts with
+    /// follows from the change after the board's previous window.
     fn run(
         lines: &[BoardLine],
         blocks: &[RecordedBlock],
@@ -194,13 +349,33 @@ impl LineCheck {
         calibration: Option<&Calibration>,
     ) -> Self {
         let mut check = Self::default();
+        let mut previous: Option<PreviousWindow> = None;
         for line in lines {
+            let state = line
+                .block
+                .zip(previous.as_ref())
+                .and_then(|(block, previous)| previous.state_before(block));
+            let other_axis = line.position.as_deref() == Some("position_unavailable=OtherAxis");
+            let recorded = line.block.and_then(|block| next_headers(blocks, block));
+            if let Some(block) = line.block {
+                let changed = blocks
+                    .binary_search_by_key(&block, |b| b.number)
+                    .ok()
+                    .zip(recorded)
+                    .filter(|_| !other_axis)
+                    .map(|(end, [.., (next, _)])| {
+                        let window = blocks[end].gains;
+                        (next.0 != window.0, next.1 != window.1)
+                    });
+                previous = Some(PreviousWindow { block, changed });
+            }
             let Some((sequence, block, window)) = line
                 .sequence
                 .zip(line.block)
                 .and_then(|(sequence, block)| Some((sequence, block, board_window(blocks, block)?)))
             else {
                 check.unmatched += 1;
+                check.agc.unmatched += 1;
                 continue;
             };
             let last = window.last().expect("a window holds SMOOTHING_BLOCKS records");
@@ -230,6 +405,14 @@ impl LineCheck {
             format_sample(frame.window.sample, block, position, &mut host)
                 .expect("measurement line fits LINE_BYTES");
             let host = host.trim_end();
+            let electrical = host
+                .split_once(" position_")
+                .map_or(host, |(electrical, _)| electrical);
+            if electrical == line.electrical() && !other_axis {
+                check.agc.compare(firmware, &frame, block, state, recorded);
+            } else {
+                check.agc.unmatched += 1;
+            }
             if host == board {
                 check.matched += 1;
             } else {
@@ -258,7 +441,7 @@ impl LineCheck {
         for example in &self.examples {
             writeln!(diagnostics, "{example}")?;
         }
-        Ok(())
+        self.agc.write(diagnostics)
     }
 }
 
@@ -500,5 +683,77 @@ mod tests {
         // corrupted line still differs there.
         let check = LineCheck::run(&lines, &blocks, &firmware, None);
         assert_eq!(counts(&check), [3, 1, 2, 0, 1, 1]);
+    }
+
+    #[test]
+    fn agc_decisions_compare_with_the_records_after_each_window() {
+        // Weak inputs: a free AGC steps up after every window. The board
+        // stepped ×2 → ×4 after window 1..=64, held in the locked window
+        // 67..=130 and stepped to ×8 after 131..=194.
+        let words = SINE_LUT_I16.map(|sine| {
+            let sample = (i32::from(ADC_MID_SCALE) + i32::from(sine) / 10) as u16;
+            pack_dual_adc(sample, sample)
+        });
+        let header = |number| {
+            match number {
+                1..=64 => (PgaGain::X2, false),
+                65 | 66 => (PgaGain::X4, true),
+                67..=194 => (PgaGain::X4, false),
+                195 | 196 => (PgaGain::X8, true),
+                _ => (PgaGain::X8, false),
+            }
+        };
+        let mut blocks: Vec<RecordedBlock> = (1..=197)
+            .map(|number| {
+                let (gain, mixed) = header(number);
+                RecordedBlock {
+                    number: BlockNumber(number),
+                    gains: (gain, gain),
+                    mixed,
+                    words,
+                }
+            })
+            .collect();
+        let firmware = Firmware::new(SMOOTHING_BLOCKS, None);
+        let lines = [64, 130, 194].map(|end: u32| {
+            let window = &blocks[end as usize - 64..end as usize];
+            let frame =
+                firmware.measure_blocks(window.iter().map(|b| &b.words), end, window[0].gains, EVIDENCE);
+            let mut text = heapless::String::<LINE_BYTES>::new();
+            format_sample(frame.window.sample, BlockNumber(end), None, &mut text).unwrap();
+            BoardLine::parse(text.as_bytes())
+        });
+        let agc = |blocks: &[RecordedBlock]| {
+            let check = LineCheck::run(&lines, blocks, &firmware, None);
+            assert_eq!(check.matched, 3);
+            let agc = check.agc;
+            (
+                [
+                    agc.matched,
+                    agc.steps,
+                    agc.mismatched,
+                    agc.unmatched,
+                    agc.unresolved,
+                ],
+                agc.examples,
+            )
+        };
+        // The first window has no previous line: free it steps, locked it
+        // holds, so it stays unresolved. The second starts locked by the
+        // step after the first, the third free.
+        assert_eq!(agc(&blocks), ([2, 1, 0, 0, 1], vec![]));
+        // The recording ends before block 197: the last decision is unseen.
+        assert_eq!(agc(&blocks[..195]), ([1, 0, 0, 1, 1], vec![]));
+        blocks[195].gains = (PgaGain::X16, PgaGain::X16);
+        assert_eq!(
+            agc(&blocks),
+            (
+                [1, 0, 1, 0, 1],
+                vec![
+                    "agc_mismatch block=194 window=4/4 predicted=8/8m,8/8m,8/8 recorded=8/8m,16/16m,8/8"
+                        .to_owned()
+                ]
+            )
+        );
     }
 }

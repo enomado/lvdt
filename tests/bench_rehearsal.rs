@@ -133,13 +133,22 @@ struct Board {
     dropped:   Vec<u32>,
 }
 
+/// A block that reaches the host other than the firmware used it.
+#[derive(Clone, Copy, PartialEq)]
+enum Damage {
+    Intact,
+    /// One byte of a sample flipped.
+    Sample(u32),
+    /// Channel A's PGA in the header replaced by ×16, the mixed mark kept.
+    GainA(u32),
+}
+
 /// The loop of `adc_dma` in src/main.rs on a model of the bench: the core
 /// stands on plateaus up the travel and back down, three times. The board
 /// converts frames with `mechanical`. While the block number is in `stall`
-/// the host reads nothing, so the ADC queue fills and drops blocks. Block
-/// `corrupt` reaches the host with one byte of a sample flipped, after the
-/// firmware used the intact copy.
-fn run_board(mechanical: Option<MechanicalScale>, stall: Range<u32>, corrupt: Option<u32>) -> Board {
+/// the host reads nothing, so the ADC queue fills and drops blocks. The
+/// `damage` happens after the firmware used the intact block.
+fn run_board(mechanical: Option<MechanicalScale>, stall: Range<u32>, damage: Damage) -> Board {
     let link = StreamLink::new();
     let (mut adc, mut samples) = (AdcQueue::new(), SampleQueue::new());
     let (mut capture, mut writer) = stream::split(&link, &mut adc, &mut samples, mechanical);
@@ -183,16 +192,19 @@ fn run_board(mechanical: Option<MechanicalScale>, stall: Range<u32>, corrupt: Op
                 let event = DmaEvent::Ready(&block);
                 let outcome = firmware.push_dma(event, &mut pga, ReadoutMode::Separate, evidence);
                 let mut block = block;
-                if corrupt == Some(number) {
+                let mut header = acquired;
+                match damage {
                     // Bit 11 of the first channel's sample: a 2048-count step.
-                    block[LUT_LEN / 3] ^= 0x0800;
+                    Damage::Sample(damaged) if damaged == number => block[LUT_LEN / 3] ^= 0x0800,
+                    Damage::GainA(damaged) if damaged == number => header.0 = PgaGain::X16,
+                    _ => {}
                 }
-                if capture.record_dma(DmaEvent::Ready(&block), acquired) {
+                if capture.record_dma(DmaEvent::Ready(&block), header) {
                     let mixed = board.mixed.contains(&number);
                     board.recording.extend(number.to_le_bytes());
                     board.recording.extend([
-                        acquired.0.as_num() | if mixed { MIXED_GAIN_FLAG } else { 0 },
-                        acquired.1.as_num(),
+                        header.0.as_num() | if mixed { MIXED_GAIN_FLAG } else { 0 },
+                        header.1.as_num(),
                     ]);
                     for word in block {
                         board.recording.extend(word.to_le_bytes());
@@ -247,7 +259,7 @@ fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 #[test]
 fn bench_path_from_board_stream_to_generated_scale() {
-    let board = run_board(None, 0..0, None);
+    let board = run_board(None, 0..0, Damage::Intact);
     assert!(board.dropped.is_empty());
     let gains: Vec<_> = board.gains.iter().map(|(_, gain)| gain.as_num()).collect();
     assert_eq!(gains, [8, 4], "AGC: {:?}", board.gains);
@@ -452,6 +464,15 @@ fn bench_path_from_board_stream_to_generated_scale() {
         )),
         "{check}"
     );
+    // The host's AGC on the same windows predicts both of the board's PGA
+    // steps and every hold, the first window included: it holds either way.
+    assert!(
+        check.contains(&format!(
+            "board_agc matched={} steps=2 mismatched=0 unmatched=0 unresolved=0\n",
+            board.frames.len()
+        )),
+        "{check}"
+    );
     let host: Vec<(u32, String)> = text(host.stdout)
         .lines()
         .filter_map(|line| {
@@ -513,7 +534,7 @@ fn bench_path_from_board_stream_to_generated_scale() {
     // every line `M` and finds the board's position in each window that
     // reached it whole.
     let stall = 4 * PLATEAU_BLOCKS + 3 * PLATEAU_BLOCKS + 100..4 * PLATEAU_BLOCKS + 3 * PLATEAU_BLOCKS + 300;
-    let calibrated = run_board(Some(scale), stall.clone(), None);
+    let calibrated = run_board(Some(scale), stall.clone(), Damage::Intact);
     assert!(!calibrated.dropped.is_empty());
     assert!(
         calibrated
@@ -570,6 +591,12 @@ fn bench_path_from_board_stream_to_generated_scale() {
         )),
         "{check}"
     );
+    // The stall hides the records after some windows; the rest compare.
+    let agc = check.lines().find(|line| line.starts_with("board_agc ")).unwrap();
+    assert!(
+        agc.contains(" steps=2 mismatched=0 ") && !agc.contains(" unmatched=0 "),
+        "{check}"
+    );
     eprintln!("{check}");
     // Without the table the same lines compare by their A/B fields.
     let electrical = capture(&calibrated, None, "electrical.adc");
@@ -624,7 +651,7 @@ fn bench_path_from_board_stream_to_generated_scale() {
     // 7. One byte of block 100 is flipped on the way to the host, after the
     // firmware averaged the intact block into the window ending at 130.
     // Only that line differs, in its A/B fields, even without a table.
-    let corrupted = run_board(Some(scale), 0..0, Some(100));
+    let corrupted = run_board(Some(scale), 0..0, Damage::Sample(100));
     assert!(corrupted.dropped.is_empty());
     let damaged = capture(&corrupted, None, "corrupted.adc");
     assert!(!damaged.status.success(), "{damaged:?}");
@@ -637,5 +664,38 @@ fn bench_path_from_board_stream_to_generated_scale() {
         "{check}"
     );
     assert!(check.contains("\nline_mismatch board=\"130 "), "{check}");
+    // The AGC decision after that window does not compare: the host does
+    // not hold the board's window.
+    assert!(
+        check.contains(&format!(
+            "board_agc matched={} steps=2 mismatched=0 unmatched=1 unresolved=0\n",
+            corrupted.frames.len() - 1
+        )),
+        "{check}"
+    );
+    eprintln!("{check}");
+
+    // 8. The header of the first record after the first PGA step names
+    // ×16 for channel A instead of the ×8 the AGC wrote. The lines all
+    // match; the decision after that window does not.
+    let (step, _) = board.gains[0];
+    let relabelled = run_board(Some(scale), 0..0, Damage::GainA(step + 1));
+    let wrong = capture(&relabelled, None, "relabelled.adc");
+    assert!(!wrong.status.success(), "{wrong:?}");
+    let check = text(wrong.stderr);
+    assert!(
+        check.contains(&format!(
+            "board_lines matched={0} mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=0\n\
+             board_agc matched={1} steps=1 mismatched=1 unmatched=0 unresolved=0\n\
+             agc_mismatch block={step} window=4/4 predicted=8/8m,8/8m,8/8 recorded=16/8m,8/8m,8/8\n",
+            relabelled.frames.len(),
+            relabelled.frames.len() - 1,
+        )),
+        "{check}"
+    );
+    assert!(
+        check.contains("решения AGC платы расходятся с пересчётом хоста после 1 из "),
+        "{check}"
+    );
     eprintln!("{check}");
 }

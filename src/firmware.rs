@@ -355,12 +355,10 @@ impl Firmware {
         let average = self.accum.drain_average(sample.sequence);
         let evidence = self.evidence.take().expect("nonempty window has evidence");
         let frame = self.window_frame(average, energy, gains, evidence);
-        let changed = match (self.mode, pga.allows_automatic_gain()) {
-            (ReadoutMode::Separate, true) => agc::tick(&mut self.agc, &average, pga),
-            (ReadoutMode::Midpoint, true) if self.midpoint.is_some() => {
-                agc::tick_independent(&mut self.agc, &average, pga)
-            }
-            _ => (false, false),
+        let changed = if pga.allows_automatic_gain() {
+            tick_agc(self.mode, self.midpoint.is_some(), &mut self.agc, &average, pga)
+        } else {
+            (false, false)
         };
         if changed.0 || changed.1 {
             self.invalidate();
@@ -411,6 +409,59 @@ impl Firmware {
         let energy = accum.energy_fractions();
         let average = accum.drain_average(sequence);
         self.window_frame(average, energy, gains, evidence)
+    }
+
+    /// PGA pair the AGC of this mode writes after the window of `frame`
+    /// when it starts the window in state `agc`, or the window's own pair
+    /// when it holds. Separate steps both inputs together, Midpoint with a
+    /// profile steps each one, Midpoint without a profile keeps its gains.
+    /// The host predicts the board's next pair from a recomputed window.
+    pub fn next_gains(&self, mut agc: Agc, frame: &ReadoutFrame) -> (PgaGain, PgaGain) {
+        let mut pga = PlannedPga(frame.window.gain_a, frame.window.gain_b);
+        tick_agc(
+            self.mode,
+            self.midpoint.is_some(),
+            &mut agc,
+            &frame.window.sample,
+            &mut pga,
+        );
+        (pga.0, pga.1)
+    }
+}
+
+/// The AGC step of `push`: one decision per complete window.
+fn tick_agc(
+    mode: ReadoutMode,
+    has_midpoint: bool,
+    agc: &mut Agc,
+    average: &DemodulatedSample,
+    pga: &mut impl GainControl,
+) -> (bool, bool) {
+    match mode {
+        ReadoutMode::Separate => agc::tick(agc, average, pga),
+        ReadoutMode::Midpoint if has_midpoint => agc::tick_independent(agc, average, pga),
+        ReadoutMode::Midpoint => (false, false),
+    }
+}
+
+/// PGA pair that `next_gains` lets the AGC write.
+struct PlannedPga(PgaGain, PgaGain);
+
+impl GainControl for PlannedPga {
+    fn gain_a(&self) -> PgaGain {
+        self.0
+    }
+
+    fn gain_b(&self) -> PgaGain {
+        self.1
+    }
+
+    fn set_gain_a(&mut self, gain: PgaGain) {
+        self.0 = gain;
+    }
+
+    fn set_gain_b(&mut self, gain: PgaGain) {
+        self.1 = gain;
     }
 }
 

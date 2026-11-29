@@ -53,7 +53,16 @@ use lvdt::mechanical_scale::{
 };
 use lvdt::pga::PgaGain;
 use lvdt::sampling::DmaEvent;
-use lvdt::usb_cdc::stream::LINE_BYTES;
+use lvdt::usb_cdc::stream::{
+    self,
+    AdcQueue,
+    Capture,
+    InPacket,
+    LINE_BYTES,
+    SampleQueue,
+    StreamLink,
+    Writer,
+};
 use lvdt::usb_cdc::{
     BlockNumber,
     MIXED_GAIN_FLAG,
@@ -125,7 +134,9 @@ fn synthetic_profile(normalization: MidpointNormalization) -> MidpointProfile {
 
 /// The loop of `adc_dma` in src/main.rs: AGC writes the PGA after a frame,
 /// the write lands a quarter into the next period, and the two periods
-/// after it are recorded as mixed, as `adc-capture` stores them.
+/// after it are recorded as mixed, as `adc-capture` stores them. Blocks and
+/// lines go out through the firmware's USB CDC `Writer`, which a host
+/// reads at once.
 struct Board {
     firmware:  Firmware,
     pga:       BoardPga,
@@ -135,18 +146,49 @@ struct Board {
     recording: Vec<u8>,
     /// PGA pairs after each AGC step, by the frame block that made it.
     steps:     Vec<(u32, (PgaGain, PgaGain))>,
+    capture:   Capture<'static>,
+    writer:    Writer<'static>,
+    /// COBS stream of the CDC port.
+    wire:      Vec<u8>,
 }
 
 impl Board {
     fn new(normalization: MidpointNormalization) -> Self {
+        // The queues and the link live as long as the test process, like
+        // the board's statics.
+        let link: &'static StreamLink = Box::leak(Box::new(StreamLink::new()));
+        let (capture, writer) = stream::split(
+            link,
+            Box::leak(Box::new(AdcQueue::new())),
+            Box::leak(Box::new(SampleQueue::new())),
+            None,
+        );
+        link.set_open(true);
         Self {
-            firmware:  Firmware::new(SMOOTHING_BLOCKS, Some(synthetic_profile(normalization))),
-            pga:       BoardPga(PgaGain::X4, PgaGain::X4),
+            firmware: Firmware::new(SMOOTHING_BLOCKS, Some(synthetic_profile(normalization))),
+            pga: BoardPga(PgaGain::X4, PgaGain::X4),
             in_flight: None,
-            mixed:     Vec::new(),
-            number:    0,
+            mixed: Vec::new(),
+            number: 0,
             recording: Vec::new(),
-            steps:     Vec::new(),
+            steps: Vec::new(),
+            capture,
+            writer,
+            wire: Vec::new(),
+        }
+    }
+
+    /// The host reads everything the writer has.
+    fn drain(&mut self) {
+        loop {
+            let before = self.wire.len();
+            self.writer.advance(InPacket::Idle, |packet| {
+                self.wire.extend_from_slice(packet);
+                true
+            });
+            if self.wire.len() == before {
+                break;
+            }
         }
     }
 
@@ -168,15 +210,23 @@ impl Board {
         for word in block {
             self.recording.extend(word.to_le_bytes());
         }
-        let DmaEvent::Ready(frame) = outcome else {
-            return None;
+        assert!(self.capture.record_dma(DmaEvent::Ready(&block), acquired));
+        let frame = match outcome {
+            DmaEvent::Ready(frame) => frame,
+            _ => {
+                self.drain();
+                return None;
+            }
         };
         let after = (self.pga.0, self.pga.1);
         if after != acquired {
+            self.capture.gain_changed();
             self.in_flight = Some((acquired, LUT_LEN / 4));
             self.mixed.extend([self.number + 1, self.number + 2]);
             self.steps.push((self.number, after));
         }
+        assert!(self.capture.record_frame(&frame));
+        self.drain();
         Some(frame)
     }
 }
@@ -276,6 +326,33 @@ fn midpoint_scale_from_board_recording_reads_frames_like_adc_replay() {
     assert!(steps.len() >= 4, "{steps:?}");
     let recording = board.recording.clone();
     assert_eq!(recording.len(), RECORD_BYTES * board.number as usize);
+
+    // `adc-capture` stores the stream as this recording and recomputes the
+    // board's windows and its independent AGC decisions: all ten steps of
+    // the signal PGA and every hold. The capture ends here, before the mode
+    // switch below: lines without a position do not say which mode the
+    // board read.
+    let capture_file = temp("capture");
+    let captured = lvdt_stdin(
+        &[
+            "adc-capture".as_ref(),
+            "midpoint-synthetic".as_ref(),
+            "--file".as_ref(),
+            "-".as_ref(),
+            capture_file.0.as_os_str(),
+        ],
+        &board.wire,
+    );
+    assert!(std::fs::read(&capture_file.0).unwrap() == recording);
+    let check = String::from_utf8(captured.stderr).unwrap();
+    assert!(
+        check.contains(&format!(
+            "board_lines matched={0} mismatched=0 unmatched=0 positions=0 other_axis=0 without_position={0}\n\
+             board_agc matched={0} steps=10 mismatched=0 unmatched=0 unresolved=0\n",
+            frames.len(),
+        )),
+        "{check}"
+    );
 
     // Bench commands on the recording.
     let plan_file = temp("plateaus");

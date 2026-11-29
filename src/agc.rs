@@ -88,6 +88,22 @@ impl Agc {
     pub const fn new() -> Self {
         Self { lock_a: 0, lock_b: 0 }
     }
+
+    /// State right after a window whose decision changed the PGA of the
+    /// channels `changed`. The host restores the board's state from the
+    /// pair its recording shows after that window.
+    ///
+    /// With a lockout of one window a channel the window left unchanged ends
+    /// it unlocked: either its lock ran out in this window, or it was free
+    /// and held. `tick` locks both channels on any change and only tests
+    /// whether either is locked, so one changed channel locks it the same way.
+    pub const fn after_window(changed: (bool, bool)) -> Self {
+        const { assert!(LOCKOUT_WINDOWS == 1, "after_window assumes a one-window lockout") };
+        Self {
+            lock_a: changed.0 as u8,
+            lock_b: changed.1 as u8,
+        }
+    }
 }
 
 pub trait GainControl {
@@ -384,6 +400,37 @@ mod tests {
         assert_eq!(tick(&mut agc, &weak, &mut pga), (true, true));
         assert_eq!((pga.gain_a(), pga.gain_b()), (PgaGain::X4, PgaGain::X4));
         assert_eq!(pga.writes, (3, 3));
+    }
+
+    #[test]
+    fn state_after_window_follows_the_changed_channels() {
+        let locks = |agc: Agc| (agc.lock_a, agc.lock_b);
+        let weak = demod_for_amplitude(1, 10);
+        let medium = demod_for_amplitude(1, 2);
+        // Common step, then the locked window and a free hold.
+        let mut agc = Agc::new();
+        let mut pga = MockPga::new(PgaGain::X2, PgaGain::X2);
+        assert_eq!(tick(&mut agc, &weak, &mut pga), (true, true));
+        assert_eq!(locks(agc), locks(Agc::after_window((true, true))));
+        assert_eq!(tick(&mut agc, &weak, &mut pga), (false, false));
+        assert_eq!(locks(agc), locks(Agc::after_window((false, false))));
+        assert_eq!(tick(&mut agc, &medium, &mut pga), (false, false));
+        assert_eq!(locks(agc), locks(Agc::after_window((false, false))));
+        // Healing one channel locks both; a restored lock of the changed
+        // channel alone holds the next window the same way.
+        let mut pga = MockPga::new(PgaGain::X4, PgaGain::X16);
+        assert_eq!(tick(&mut Agc::new(), &medium, &mut pga), (false, true));
+        let mut restored = Agc::after_window((false, true));
+        assert_eq!(tick(&mut restored, &weak, &mut pga), (false, false));
+        assert_eq!(locks(restored), (0, 0));
+        // Independent steps lock only the changed channel.
+        let mut agc = Agc::new();
+        let mut pga = MockPga::new(PgaGain::X4, PgaGain::X4);
+        let sample = mixed_sample(weak, medium);
+        assert_eq!(tick_independent(&mut agc, &sample, &mut pga), (true, false));
+        assert_eq!(locks(agc), locks(Agc::after_window((true, false))));
+        assert_eq!(tick_independent(&mut agc, &weak, &mut pga), (false, true));
+        assert_eq!(locks(agc), locks(Agc::after_window((false, true))));
     }
 
     #[test]

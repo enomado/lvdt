@@ -79,7 +79,16 @@ fn fixture() -> (Vec<u8>, Vec<u8>) {
     let mut expected_adc = Vec::new();
     let x2 = PgaGain::X2;
     let x4 = PgaGain::X4;
-    let before = period(4, 2);
+    // Both inputs below a quarter of the reference: after the window 5..=68
+    // the AGC steps ×2 → ×4, as the stream shows. B doubles A sample by
+    // sample, so the weak codes keep the ratio at exactly 1/3.
+    let before = SINE_LUT_I16.map(|sine| {
+        let a = i32::from(sine) / 10;
+        pack_dual_adc(
+            (ADC_MID_SCALE as i32 + a) as u16,
+            (ADC_MID_SCALE as i32 + 2 * a) as u16,
+        )
+    });
     let after = period(2, 4);
 
     // Two blocks are lost before the first status. Then a gain change and
@@ -154,8 +163,11 @@ fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
     assert_eq!(
         from_file.stderr,
         b"usb adc_blocks=198 malformed_records=2 truncated_record=true dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n\
-          board_lines matched=1 mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=1\n"
+          board_lines matched=1 mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=1\n\
+          board_agc matched=0 steps=0 mismatched=0 unmatched=0 unresolved=1\n"
     );
+    // The stream starts with that window: its lockout is unknown, and a
+    // locked AGC would have held. So the step after it is not compared.
 
     let (mut master, slave) = TTYPort::pair().unwrap();
     master.set_timeout(Duration::from_secs(3)).unwrap();
@@ -183,7 +195,8 @@ fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
     assert_eq!(
         from_port.stderr,
         b"usb adc_blocks=198 malformed_records=0 truncated_record=false dropped_adc_first=2 dropped_adc_last=3 dropped_adc_delta=1\n\
-          board_lines matched=1 mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=1\n"
+          board_lines matched=1 mismatched=0 unmatched=0 positions=0 other_axis=0 without_position=1\n\
+          board_agc matched=0 steps=0 mismatched=0 unmatched=0 unresolved=1\n"
     );
 
     let replay = Command::new(env!("CARGO_BIN_EXE_lvdt"))
