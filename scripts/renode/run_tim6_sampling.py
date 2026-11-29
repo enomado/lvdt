@@ -78,8 +78,8 @@ def main():
     passed, lines = run_renode(renode, here, elf, "tim6_pga", f' "{layout}"', prefix)
     dumps = [line.removeprefix(prefix + " FRAME ").rsplit(maxsplit=1)
              for line in lines if line.startswith(prefix + " FRAME ")]
-    if len(dumps) != 2:
-        raise SystemExit(f"Ожидалось два кадра {prefix}, получено {len(dumps)}")
+    if len(dumps) != 3:
+        raise SystemExit(f"Ожидалось три кадра {prefix}, получено {len(dumps)}")
     frames = decode_frame_dumps([dump for dump, _ in dumps])
     samples = {frame[0]: project_period(data) for frame, (_, data) in zip(frames, dumps)}
     check_frames = f"frames = {frames!r}\nexpected_samples = {samples!r}\n" + GDB_FRAMES

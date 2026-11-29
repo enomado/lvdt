@@ -2,8 +2,8 @@
 # Сценарий монитора Renode, загружается после dma_loss.py и tim6_sampling.py.
 
 PGA_INPUT_PEAKS = 0x500003ec
-OLD_PEAKS, TRANSITION_PEAKS, FRESH_PEAKS = (100, 180), (540, 900), (180, 100)
-OLD_GAINS, MIXED_GAINS, FRESH_GAINS = (2, 2), (4, 2), (4, 4)
+OLD_PEAKS, TRANSITION_PEAKS, HOT_PEAKS = (100, 180), (540, 900), (450, 250)
+OLD_GAINS, MIXED_GAINS, RAISED_GAINS = (2, 2), (4, 2), (4, 4)
 
 
 def run_tim6_pga(layout):
@@ -22,8 +22,9 @@ def run_tim6_pga(layout):
 
     first = QUARANTINE + WINDOW
     mixed_block = first + 1
-    fresh_start = first + QUARANTINE + 1
-    next_frame = first + QUARANTINE + WINDOW
+    hot_start = first + QUARANTINE + 1
+    locked_frame = first + QUARANTINE + WINDOW
+    down_frame = locked_frame + WINDOW
     boundary = first * BLOCK_LEN
     # Время модели — целые периоды TIM6 от TC блока 66. Записи CSR
     # происходят между 32-м и 33-м, затем между 34-м и 35-м update.
@@ -59,16 +60,16 @@ def run_tim6_pga(layout):
     def before_csr(_cpu, address, _width, value):
         try:
             channel = OPAMP_CSR.index(address)
-            start, end, gains = ((boundary, before_a, OLD_GAINS),
-                                 (before_a, before_b, MIXED_GAINS))[channel]
-            require(read(TIM6_STEP) == start and read(DMA1_ISR) & ADC_FLAGS == 0,
-                    "OPAMP{} записан вне IRQ смены PGA после W1C".format(channel + 1))
-            require(value == raised_csrs[channel]
-                    and pga_gains(tuple(read(csr) for csr in OPAMP_CSR)) == gains,
-                    "неверный порядок или содержимое записей OPAMP1/2")
-            for event in range(start + 1, end + 1):
-                step(event, TRANSITION_PEAKS, gains)
-            trace.append(("CSR", channel + 1, end))
+            if read(TIM6_STEP) < mixed_block * BLOCK_LEN:
+                start, end, gains = ((boundary, before_a, OLD_GAINS),
+                                     (before_a, before_b, MIXED_GAINS))[channel]
+                require(read(TIM6_STEP) == start and read(DMA1_ISR) & ADC_FLAGS == 0,
+                        "OPAMP{} записан вне IRQ смены PGA после W1C".format(channel + 1))
+                require(pga_gains(tuple(read(csr) for csr in OPAMP_CSR)) == gains,
+                        "неверный порядок записей OPAMP1/2")
+                for event in range(start + 1, end + 1):
+                    step(event, TRANSITION_PEAKS, gains)
+            trace.append(("CSR", channel + 1, read(TIM6_STEP), value))
         except AssertionError as error:
             hook_failures.append(str(error))
 
@@ -87,15 +88,17 @@ def run_tim6_pga(layout):
 
     set_peaks(OLD_PEAKS)
     latest = 0
-    for block in range(1, next_frame + 1):
-        if block == fresh_start:
-            set_peaks(FRESH_PEAKS)
+    for block in range(1, down_frame + 1):
+        if block == hot_start:
+            set_peaks(HOT_PEAKS)
         if block <= first:
             peaks, gains = OLD_PEAKS, OLD_GAINS
-        elif block < fresh_start:
-            peaks, gains = TRANSITION_PEAKS, FRESH_GAINS
+        elif block < hot_start:
+            peaks, gains = TRANSITION_PEAKS, RAISED_GAINS
         else:
-            peaks, gains = FRESH_PEAKS, FRESH_GAINS
+            # При x4 пик A равен 1800 (выше 75% шкалы без клиппинга),
+            # а пик B равен 1000 и сам по себе не требует смены PGA.
+            peaks, gains = HOT_PEAKS, RAISED_GAINS
         start = before_b if block == mixed_block else (block - 1) * BLOCK_LEN
         end = block * BLOCK_LEN
         for event in range(start + 1, end + 1):
@@ -110,8 +113,16 @@ def run_tim6_pga(layout):
             set_peaks(TRANSITION_PEAKS)
         flag = HT if block % 2 else TC
         expected_trace = [("IRQ12", end, flag)]
+        expected_writes, expected_csrs = (2, 2), raised_csrs
+        if block < first:
+            expected_writes, expected_csrs = (1, 1), initial_csrs
         if block == first:
-            expected_trace.extend([("CSR", 1, before_a), ("CSR", 2, before_b)])
+            expected_trace.extend([("CSR", 1, before_a, raised_csrs[0]),
+                                   ("CSR", 2, before_b, raised_csrs[1])])
+        if block == down_frame:
+            expected_trace.extend([("CSR", 1, end, initial_csrs[0]),
+                                   ("CSR", 2, end, initial_csrs[1])])
+            expected_writes, expected_csrs = (3, 3), initial_csrs
         run_for("0.0004")
         require(not hook_failures, " / ".join(hook_failures))
         require(trace == expected_trace,
@@ -120,12 +131,10 @@ def run_tim6_pga(layout):
                 and not read(DMA_IRQ_LINE) and not read(NVIC_ISPR0) & IRQ12_BIT,
                 "блок #{}: неверное подтверждение IRQ12".format(block))
         del trace[:]
-        expected_writes = (1, 1) if block < first else (2, 2)
-        expected_csrs = initial_csrs if block < first else raised_csrs
         require(tuple(read(address) for address in OPAMP_CSR_WRITES) == expected_writes
                 and tuple(read(address) for address in OPAMP_CSR) == expected_csrs,
                 "блок #{}: неожиданные записи CSR".format(block))
-        publishes = block in (first, next_frame)
+        publishes = block in (first, locked_frame, down_frame)
         if publishes:
             latest = block
         frame_is(latest, block)
@@ -136,8 +145,10 @@ def run_tim6_pga(layout):
                 block, block, gains[0], gains[1], ratio,
                 hex_dump(frame_addr, frame_size), hex_dump(half, 4 * BLOCK_LEN)))
 
-    print("LVDT TIM6 PGA PASS (TC #{}, A x4/B x2 at TIM6 #{}-{}, HT #{}, next TC #{})".format(
-        boundary, before_a + 1, before_b, mixed_block * BLOCK_LEN, (mixed_block + 1) * BLOCK_LEN))
+    print("LVDT TIM6 PGA PASS (TC #{}, A x4/B x2 at TIM6 #{}-{}, HT #{}, next TC #{}, "
+          "hold at block #{}, down at block #{})".format(
+              boundary, before_a + 1, before_b, mixed_block * BLOCK_LEN,
+              (mixed_block + 1) * BLOCK_LEN, locked_frame, down_frame))
 
 
 def mc_run_tim6_pga(layout):

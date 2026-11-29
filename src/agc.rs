@@ -227,13 +227,14 @@ mod tests {
 
     #[derive(Debug)]
     struct MockPga {
-        a: PgaGain,
-        b: PgaGain,
+        a:      PgaGain,
+        b:      PgaGain,
+        writes: (u8, u8),
     }
 
     impl MockPga {
         fn new(a: PgaGain, b: PgaGain) -> Self {
-            Self { a, b }
+            Self { a, b, writes: (0, 0) }
         }
     }
 
@@ -247,10 +248,12 @@ mod tests {
         }
 
         fn set_gain_a(&mut self, gain: PgaGain) {
+            self.writes.0 += 1;
             self.a = gain;
         }
 
         fn set_gain_b(&mut self, gain: PgaGain) {
+            self.writes.1 += 1;
             self.b = gain;
         }
     }
@@ -349,16 +352,28 @@ mod tests {
     }
 
     #[test]
-    fn tick_steps_both_channels_up_when_both_are_weak() {
-        let sample = demod_for_amplitude(1, 10);
+    fn common_gain_increase_holds_one_hot_window_then_steps_down() {
+        // Пики ADC после усиления совпадают со сценарием Renode TIM6 PGA.
+        let weak = mixed_sample(demod_for_amplitude(200, 2047), demod_for_amplitude(360, 2047));
+        let hot = mixed_sample(demod_for_amplitude(1800, 2047), demod_for_amplitude(1000, 2047));
+        assert_eq!(decide(hot.a, hot.stats_a), AgcAction::StepDown);
+        assert_eq!(decide(hot.b, hot.stats_b), AgcAction::Hold);
+        assert_eq!(hot.stats_a.sat_count, 0);
+
         let mut agc = Agc::new();
         let mut pga = MockPga::new(PgaGain::X2, PgaGain::X2);
 
-        assert_eq!(tick(&mut agc, &sample, &mut pga), (true, true));
+        assert_eq!(tick(&mut agc, &weak, &mut pga), (true, true));
         assert_eq!((pga.gain_a(), pga.gain_b()), (PgaGain::X4, PgaGain::X4));
+        assert_eq!(pga.writes, (1, 1));
 
-        assert_eq!(tick(&mut agc, &sample, &mut pga), (false, false));
+        assert_eq!(tick(&mut agc, &hot, &mut pga), (false, false));
         assert_eq!((pga.gain_a(), pga.gain_b()), (PgaGain::X4, PgaGain::X4));
+        assert_eq!(pga.writes, (1, 1));
+
+        assert_eq!(tick(&mut agc, &hot, &mut pga), (true, true));
+        assert_eq!((pga.gain_a(), pga.gain_b()), (PgaGain::X2, PgaGain::X2));
+        assert_eq!(pga.writes, (2, 2));
     }
 
     #[test]
