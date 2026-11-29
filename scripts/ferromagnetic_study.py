@@ -35,6 +35,60 @@ class Period:
         return tuple(self.phasor(s.secondary_v[k] for s in self.samples) for k in range(2))
 
 
+@dataclass(frozen=True)
+class AmplitudeStep:
+    cycle_fraction: float
+    drive_v_rms: float
+
+    def __post_init__(self):
+        if (not 0 < self.cycle_fraction < 1 or not math.isfinite(self.drive_v_rms)
+                or self.drive_v_rms < 0):
+            raise ValueError("amplitude step requires an interior phase and finite nonnegative RMS drive")
+
+
+def advance_cycle(model, topology, frequency_hz, drive_v_rms, steps_per_cycle, state, *,
+                  amplitude_step=None):
+    """Advance one cycle and return only the regular grid endpoints.
+
+    Evaluate the sinusoid at the end of each implicit step. At a jump the
+    step ending there uses the left limit, then the remainder starts with
+    that full magnetic state and uses the new envelope. A jump exactly on
+    the grid therefore retains the endpoint on the old side of the jump.
+    The output interval's energy ledger includes both substeps.
+    """
+    dt = 1/frequency_hz/steps_per_cycle
+    peak = math.sqrt(2)*drive_v_rms
+    if amplitude_step is not None:
+        change = amplitude_step.cycle_fraction * steps_per_cycle
+    samples = []
+    for k in range(1, steps_per_cycle+1):
+        duration = dt
+        left = None
+        if amplitude_step is not None and change < k:
+            fraction = change - (k-1)
+            if fraction > 0:
+                left_drive = peak * math.cos(math.tau * amplitude_step.cycle_fraction)
+                left = model.step(state, dt*fraction, left_drive, topology)
+                state = left.state
+                duration *= k - change
+            peak = math.sqrt(2)*amplitude_step.drive_v_rms
+            amplitude_step = None
+        drive = peak * math.cos(math.tau*k/steps_per_cycle)
+        step = model.step(state, duration, drive, topology)
+        if left is not None:
+            step = replace(
+                step, source_work_j=left.source_work_j + step.source_work_j,
+                resistive_loss_j=left.resistive_loss_j + step.resistive_loss_j,
+                hysteresis_loss_j=left.hysteresis_loss_j + step.hysteresis_loss_j,
+                viscous_loss_j=left.viscous_loss_j + step.viscous_loss_j,
+                numerical_loss_j=left.numerical_loss_j + step.numerical_loss_j,
+                stored_change_j=left.stored_change_j + step.stored_change_j,
+            )
+        state = step.state
+        samples.append(step)
+    return tuple(samples)
+
+
 def periodic_response(model, topology, frequency_hz, drive_v_rms, steps_per_cycle=256,
                       max_cycles=100, periodic_tolerance=1e-7, initial_state=None, *,
                       on_cycle=None):
@@ -51,18 +105,11 @@ def periodic_response(model, topology, frequency_hz, drive_v_rms, steps_per_cycl
             or not isinstance(max_cycles, int) or max_cycles < 2
             or not math.isfinite(periodic_tolerance) or periodic_tolerance <= 0):
         raise ValueError("positive frequency/tolerance, nonnegative RMS drive, >=16 steps and >=2 cycles required")
-    dt = 1/frequency_hz/steps_per_cycle
     state = model.demagnetized_state() if initial_state is None else initial_state
     previous = None
     for cycle in range(1, max_cycles+1):
-        samples = []
-        for k in range(steps_per_cycle):
-            # Phase is relative to this call; state and absolute time are retained.
-            drive = math.sqrt(2)*drive_v_rms*math.cos(2*math.pi*(k+1)/steps_per_cycle)
-            step = model.step(state, dt, drive, topology)
-            state = step.state
-            samples.append(step)
-        samples = tuple(samples)
+        samples = advance_cycle(model, topology, frequency_hz, drive_v_rms, steps_per_cycle, state)
+        state = samples[-1].state
         if on_cycle is not None:
             on_cycle(samples)
         # Physical scales keep units from being mixed in the stopping criterion.

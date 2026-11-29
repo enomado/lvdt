@@ -80,10 +80,13 @@ struct Case {
     samples:  Vec<[f64; 2]>,
 }
 
+struct AdcSampleOffset(f64);
+
 struct DriveStep {
     setup:   ReadoutSetup,
     settled: [f64; 2],
     periods: Vec<Vec<[f64; 2]>>,
+    offset:  AdcSampleOffset,
 }
 
 struct Study {
@@ -149,6 +152,7 @@ fn study() -> &'static Study {
                         },
                         settled: [number(5), number(6)],
                         periods: Vec::new(),
+                        offset:  AdcSampleOffset(number(7)),
                     })
                 }
                 "period" => result.drive_steps.last_mut().unwrap().periods.push(Vec::new()),
@@ -169,7 +173,7 @@ fn study() -> &'static Study {
         for case in &result.cases {
             assert_eq!(case.samples.len(), LUT_LEN);
         }
-        assert_eq!(result.drive_steps.len(), 2);
+        assert_eq!(result.drive_steps.len(), 6);
         for step in &result.drive_steps {
             assert!(step.periods.len() >= 3);
             assert!(step.periods.iter().all(|period| period.len() == LUT_LEN));
@@ -683,15 +687,22 @@ fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
     };
 
     const MIXED_FRAME: u32 = 66;
+    let mut inside_period = [Vec::new(), Vec::new()];
     for step in &study().drive_steps {
         let setup = &step.setup;
+        let offset = step.offset.0;
         let (before, transition) = step.periods.split_first().unwrap();
         let settled = transition.last().unwrap();
         let (sign, late_channel, late_fault) = match setup.mode {
             ReadoutMode::Separate => (-1., InputChannel::A, InputFault::ExcessDistortion),
             ReadoutMode::Midpoint => (1., InputChannel::B, InputFault::ExcessResidual),
         };
-        for (change_block, next_gain, fresh_frame) in [(4, X4, 130), (29, X8, 132)] {
+        let scenarios: &[_] = if offset == 0. {
+            &[(4, X4, 130), (29, X8, 132)]
+        } else {
+            &[(4, X4, 130)]
+        };
+        for &(change_block, next_gain, fresh_frame) in scenarios {
             let last_integrated_block = change_block + transition.len() as u32 - 1;
             assert!(last_integrated_block <= MIXED_FRAME);
             let mut firmware = firmware_with_blocks(
@@ -746,7 +757,7 @@ fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
                     };
                     // run_drive_step.py compares the integer frame and per-channel writes.
                     println!(
-                        "DRIVE STEP {change_block} {block} {} {} {} {} {} {} {} {} {result}",
+                        "DRIVE STEP {change_block} {offset} {block} {} {} {} {} {} {} {} {} {result}",
                         frame.window.gain_a.as_num(),
                         frame.window.gain_b.as_num(),
                         pga.writes[0],
@@ -759,6 +770,13 @@ fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
                 }
 
                 if block == MIXED_FRAME {
+                    if offset != 0. {
+                        let topology = match setup.mode {
+                            ReadoutMode::Separate => 0,
+                            ReadoutMode::Midpoint => 1,
+                        };
+                        inside_period[topology].push(iq);
+                    }
                     let result = if next_gain == X8 {
                         let error = ReadoutError::Measurement(MeasurementError::Input {
                             channel: late_channel,
@@ -776,7 +794,7 @@ fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
                             / f64::from(IQ_AMPLITUDE)
                     });
                     eprintln!(
-                        "{:?} drive step #{change_block}, periodic by #{last_integrated_block}: mixed I/Q {iq:.4?}, \
+                        "{:?} drive step #{change_block} at ADC offset {offset}, periodic by #{last_integrated_block}: mixed I/Q {iq:.4?}, \
                          max projection error {projection_error:.4} ADC counts; \
                          peak-equivalent energy {energy_pct:.2?}%; {result}; ×4 -> ×{}",
                         setup.mode,
@@ -798,6 +816,13 @@ fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
                 }
             }
         }
+    }
+    for comparison in inside_period {
+        let [early, late] = comparison.as_slice() else {
+            panic!("expected both offsets inside one ADC interval");
+        };
+        let [di, dq] = [early[0][0] - late[0][0], early[0][1] - late[0][1]];
+        assert!(di.hypot(dq) > 0.01, "mixed frame A I/Q difference: {di}, {dq}");
     }
 }
 

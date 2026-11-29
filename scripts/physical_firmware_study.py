@@ -15,11 +15,12 @@ import math
 import sys
 
 from ferromagnetic_model import Material, from_circuit
-from ferromagnetic_study import periodic_response
+from ferromagnetic_study import AmplitudeStep, advance_cycle, periodic_response
 from midpoint_study import Circuit
 
 
 ADC_SAMPLES = 128
+INSIDE_PERIOD_STEP_OFFSETS = (63.625, 63.875)
 # Same integer timer divider as firmware, not nominal 2500 Hz.
 FREQUENCY_HZ = 170_000_000 / 531 / ADC_SAMPLES
 
@@ -99,12 +100,21 @@ def adc_inputs(case, step):
     return (b, a) if case.swap else (a, b)
 
 
-def excitation_transition(case, new_drive_rms):
-    """Step the envelope at a period boundary, with the same phase and model."""
+def excitation_transition(case, new_drive_rms, *, change_at_adc_sample=0.):
+    """Step the envelope at a fractional ADC index measured from the block boundary."""
     model, before = solve(case)
+    state = before.samples[-1].state
     cycles = []
+    if change_at_adc_sample != 0:
+        mixed = advance_cycle(
+            model, case.topology, FREQUENCY_HZ, case.drive_rms, case.steps, state,
+            amplitude_step=AmplitudeStep(change_at_adc_sample / ADC_SAMPLES, new_drive_rms),
+        )
+        cycles.append(mixed)
+        state = mixed[-1].state
+    # Only complete cycles at the new amplitude participate in settling.
     periodic_response(model, case.topology, FREQUENCY_HZ, new_drive_rms, case.steps,
-                      initial_state=before.samples[-1].state, on_cycle=cycles.append)
+                      initial_state=state, on_cycle=cycles.append)
     return before, tuple(cycles)
 
 
@@ -154,12 +164,12 @@ def cases():
     yield Case("midpoint_open", open_lead=True)
 
 
-def excitation_step_fixture(topology):
+def excitation_step_fixture(topology, change_at_adc_sample=0.):
     # Match both ADC paths to the AGC range at an initial x4. The source
     # monitor is ideal and the fixed front-end scales are synthetic.
     fixed = {"separate": (.28, .28), "midpoint": (5.8, .42)}[topology]
     case = Case("drive_step", topology, nonlinear=True, steps=256)
-    before, cycles = excitation_transition(case, .2)
+    before, cycles = excitation_transition(case, .2, change_at_adc_sample=change_at_adc_sample)
     periods = [transition_adc_period(case, cycle) for cycle in
                (before.samples, *cycles)]
     return case, fixed, periods
@@ -167,15 +177,16 @@ def excitation_step_fixture(topology):
 
 def emit_excitation_steps(writer):
     for topology in ("separate", "midpoint"):
-        case, fixed, periods = excitation_step_fixture(topology)
-        initial = periods[0]
-        phase = cmath.phase(fundamental(v[0] for v in initial) /
-                            fundamental(v[1] for v in initial))
-        settled, _, _ = oracle(case, periods[-1], phase)
-        writer.writerow(("drive_step", topology, phase, *fixed, settled.real, settled.imag))
-        for period in periods:
-            writer.writerow(("period",))
-            writer.writerows(("sample", a, b) for a, b in period)
+        for offset in (0., *INSIDE_PERIOD_STEP_OFFSETS):
+            case, fixed, periods = excitation_step_fixture(topology, offset)
+            initial = periods[0]
+            phase = cmath.phase(fundamental(v[0] for v in initial) /
+                                fundamental(v[1] for v in initial))
+            settled, _, _ = oracle(case, periods[-1], phase)
+            writer.writerow(("drive_step", topology, phase, *fixed, settled.real, settled.imag, offset))
+            for period in periods:
+                writer.writerow(("period",))
+                writer.writerows(("sample", a, b) for a, b in period)
 
 
 def emit(writer):
