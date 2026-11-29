@@ -67,6 +67,7 @@ mod coupled;
 
 use coupled::{
     ReadoutSetup,
+    TravelCycle,
     TravelPass,
     TravelPoint,
     model_fixture,
@@ -793,7 +794,7 @@ fn nominal_midpoint_profile(setup: &ReadoutSetup, signal_residual_rms_v: f64) ->
 
 fn travel() -> &'static [TravelPoint] {
     static TRAVEL: OnceLock<Vec<TravelPoint>> = OnceLock::new();
-    TRAVEL.get_or_init(|| travel_points(&["travel"]))
+    TRAVEL.get_or_init(|| travel_points(&["travel"], 28))
 }
 
 /// `adc-replay` for a travel setup. Midpoint judges harmonics by the
@@ -945,26 +946,36 @@ fn polynomial_mechanical_calibration_removes_saturated_travel_nonlinearity() {
     }
 }
 
-/// A `pass` record names the core position after the direction and the
-/// plateau coordinate last; a `travel` record has only the position.
+/// A `pass` record names the core position after the direction, the
+/// plateau coordinate and the cycle last; a `travel` record has only the
+/// position and is cycle 1.
 #[test]
-fn travel_records_carry_the_core_and_the_plateau() {
+fn travel_records_carry_the_core_the_plateau_and_the_cycle() {
     let records = "travel,midpoint,-8,0,-0.03,0.5,0.125,0.1,0.01,0.9\n\
-                   pass,midpoint,down,23.5,1,-0.002,0.5,0.125,0.2,0.02,0.95,20\n";
+                   pass,midpoint,down,23.5,1,-0.002,0.5,0.125,0.2,0.02,0.95,20,1\n\
+                   pass,midpoint,up,21.5,1,-0.002,0.5,0.125,0.2,0.02,0.95,20,2\n";
     let points = travel_records(records);
     let read: Vec<_> = points
         .iter()
-        .map(|p| (p.pass, p.position_um, p.plateau_um, p.fit, p.saturation))
+        .map(|p| (p.pass, p.cycle, p.position_um, p.plateau_um, p.fit, p.saturation))
         .collect();
     assert_eq!(
         read,
         [
-            (TravelPass::Independent, -8., -8., false, 0.9),
-            (TravelPass::Down, 23.5, 20., true, 0.95),
+            (TravelPass::Independent, TravelCycle(1), -8., -8., false, 0.9),
+            (TravelPass::Down, TravelCycle(1), 23.5, 20., true, 0.95),
+            (TravelPass::Up, TravelCycle(2), 21.5, 20., true, 0.95),
         ]
     );
     assert_eq!(points[1].setup.fixed, [0.5, 0.125]);
     assert_eq!([points[1].expected, points[1].quadrature], [0.2, 0.02]);
+}
+
+/// The previous `pass` record without the cycle field is refused.
+#[test]
+#[should_panic(expected = "pass,midpoint,down,23.5")]
+fn travel_records_refuse_a_pass_without_the_cycle() {
+    travel_records("pass,midpoint,down,23.5,1,-0.002,0.5,0.125,0.2,0.02,0.95,20\n");
 }
 
 #[test]
@@ -975,7 +986,7 @@ fn one_calibration_reads_both_travel_directions_of_pinned_core_alike() {
     let [plan_path, table_path] = ["plateaus", "table"].map(|name| {
         MeasurementFile(std::env::temp_dir().join(format!("lvdt-passes-{name}-{}.txt", std::process::id())))
     });
-    let history = travel_points(&["travel-passes"]);
+    let history = travel_points(&["travel-passes"], 56);
     for mode in [ReadoutMode::Separate, ReadoutMode::Midpoint] {
         let name = if mode == ReadoutMode::Separate {
             "separate"

@@ -292,48 +292,93 @@ def emit_travel(writer):
             writer.writerows(("sample", a, b) for a, b in values)
 
 
-def travel_passes(topology, backlash_um=0, xs=None):
+# Shortened travel of `travel-passes --points fit+2`: every fit coordinate
+# and one check coordinate on each side of the centre.
+TRAVEL_SHORT_CHECK_UM = (-33, 38)
+TRAVEL_POINTS = {"all": (*TRAVEL_FIT_UM, *TRAVEL_CHECK_UM),
+                 "fit+2": (*TRAVEL_FIT_UM, *TRAVEL_SHORT_CHECK_UM)}
+
+
+def travel_passes(topology, backlash_um=0, xs=None, cycles=1, cycle_offset_um=0):
     """One continuous history: settle at the first plateau from the
     demagnetized state, step up through every travel coordinate `xs` (by
-    default the whole travel, -70 to +70 um), then back down.
+    default the whole travel, -70 to +70 um), then back down, `cycles` times.
 
     Each position starts from the last state of the previous one, so currents,
-    flux, pinned polarization and viscosity carry over; the core is moved
-    between two samples. On the way down the core stands `backlash_um` above
-    the plateau coordinate, as a lead screw with backlash would leave it.
-    Returns (direction, plateau coordinate, case, ADC period, saturation);
-    `case.x_um` is where the core actually stands. The last plateau closes
-    the up pass and opens the down pass.
+    flux, pinned polarization and viscosity carry over, also from one cycle
+    to the next; the core is moved between two samples. Cycle k, counted
+    from 1, stands (k - 1) * `cycle_offset_um` above the plateau coordinate,
+    as a stage drifting between runs would leave it. On the way down the core
+    stands `backlash_um` higher still, as a lead screw with backlash would
+    leave it. Returns (cycle, direction, plateau coordinate, case, ADC period,
+    saturation); `case.x_um` is where the core actually stands. The last
+    plateau closes the up pass and opens the down pass.
     """
-    xs = sorted(xs or (*TRAVEL_FIT_UM, *TRAVEL_CHECK_UM))
+    xs = sorted(xs or TRAVEL_POINTS["all"])
     state, result = None, []
-    for direction, order, offset in (("up", xs, 0), ("down", xs[::-1], backlash_um)):
-        for x in order:
-            case = travel_case(topology, x + offset, memory=True)
-            model = build_model(case)
-            period = periodic_response(model, topology, FREQUENCY_HZ, case.drive_rms, case.steps,
-                                       max_cycles=300, initial_state=state)
-            state = period.samples[-1].state
-            result.append((direction, x, case, sampled_period(case, period),
-                           peak_saturation(model, period)))
+    for cycle in range(1, cycles + 1):
+        drift = (cycle - 1)*cycle_offset_um
+        for direction, order, offset in (("up", xs, drift), ("down", xs[::-1], drift + backlash_um)):
+            for x in order:
+                case = travel_case(topology, x + offset, memory=True)
+                model = build_model(case)
+                period = periodic_response(model, topology, FREQUENCY_HZ, case.drive_rms,
+                                           case.steps, max_cycles=300, initial_state=state)
+                state = period.samples[-1].state
+                result.append((cycle, direction, x, case, sampled_period(case, period),
+                               peak_saturation(model, period)))
     return result
 
 
-def emit_travel_passes(writer, backlash_um=0):
-    """`pass` records: the core position, then as the last field the plateau
-    coordinate the down pass was meant to reach; both agree on the way up."""
+def emit_travel_passes(writer, **history):
+    """`pass` records: the core position, then the plateau coordinate the
+    pass was meant to reach and, last, the cycle counted from 1. Position and
+    plateau agree on the way up of the first cycle. `history` holds the
+    keyword arguments of `travel_passes`."""
     topologies = ("separate", "midpoint")
     # Each history is sequential; the two topologies run side by side.
     with ProcessPoolExecutor(max_workers=2) as pool:
-        histories = list(pool.map(partial(travel_passes, backlash_um=backlash_um), topologies))
+        histories = list(pool.map(partial(travel_passes, **history), topologies))
     for topology, history in zip(topologies, histories):
         phase = off_null_phase(topology, memory=True)
-        for direction, plateau, case, values, saturation in history:
+        for cycle, direction, plateau, case, values, saturation in history:
             expected, _, _ = oracle(case, values, phase)
             writer.writerow(("pass", topology, direction, case.x_um, int(plateau in TRAVEL_FIT_UM),
                              phase, *case.fixed_gains, expected.real, expected.imag, saturation,
-                             plateau))
+                             plateau, cycle))
             writer.writerows(("sample", a, b) for a, b in values)
+
+
+TRAVEL_PASSES_USAGE = ("usage: physical_firmware_study.py travel-passes [--backlash-um B] "
+                       "[--cycles N] [--cycle-offset-um D] [--points all|fit+2]")
+
+
+def travel_passes_arguments(args):
+    """Keyword arguments of `travel_passes` from the `travel-passes` options."""
+    history = {}
+    names = {"--backlash-um": "backlash_um", "--cycles": "cycles",
+             "--cycle-offset-um": "cycle_offset_um", "--points": "xs"}
+    if len(args) % 2:
+        sys.exit(TRAVEL_PASSES_USAGE)
+    for option, value in zip(args[::2], args[1::2]):
+        name = names.get(option)
+        if name is None or name in history:
+            sys.exit(TRAVEL_PASSES_USAGE)
+        try:
+            match name:
+                case "cycles":
+                    history[name] = int(value)
+                    if history[name] < 1:
+                        sys.exit("travel-passes: --cycles must be at least 1")
+                case "xs":
+                    history[name] = TRAVEL_POINTS[value]
+                case _:
+                    history[name] = float(value)
+                    if not math.isfinite(history[name]):
+                        sys.exit(f"travel-passes: {option} must be finite")
+        except (ValueError, KeyError):
+            sys.exit(TRAVEL_PASSES_USAGE)
+    return history
 
 
 def main():
@@ -341,17 +386,11 @@ def main():
         emit_travel(csv.writer(sys.stdout))
         return
     if sys.argv[1:2] == ["travel-passes"]:
-        match sys.argv[2:]:
-            case []:
-                backlash_um = 0
-            case ["--backlash-um", value]:
-                backlash_um = float(value)
-            case _:
-                sys.exit("usage: physical_firmware_study.py travel-passes [--backlash-um B]")
-        emit_travel_passes(csv.writer(sys.stdout), backlash_um)
+        emit_travel_passes(csv.writer(sys.stdout), **travel_passes_arguments(sys.argv[2:]))
         return
     if sys.argv[1:]:
-        sys.exit("usage: physical_firmware_study.py [travel|travel-passes [--backlash-um B]]")
+        sys.exit("usage: physical_firmware_study.py [travel|travel-passes [options]]\n"
+                 + TRAVEL_PASSES_USAGE)
     emit(csv.writer(sys.stdout))
 
 

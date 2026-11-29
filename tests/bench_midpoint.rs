@@ -87,6 +87,7 @@ mod coupled;
 use board::BoardPga;
 use coupled::{
     ReadoutSetup,
+    TravelCycle,
     TravelPass,
     TravelPoint,
     travel_points,
@@ -116,6 +117,15 @@ mod generated_passes {
 
     use lvdt::mechanical_scale;
     include!("data/mechanical_passes_midpoint.rs");
+}
+
+/// Scale of the repeatability bench on `travel-passes --cycles 2`: the same
+/// material memory and profile as `generated_passes`, but the table means
+/// of its own recording differ from those of the full travel in the sixth
+/// decimal.
+mod generated_cycles {
+    use lvdt::mechanical_scale;
+    include!("data/mechanical_cycles_midpoint.rs");
 }
 
 const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
@@ -448,7 +458,7 @@ fn ratios(frame: &ReadoutFrame) -> [f64; 2] {
 
 #[test]
 fn bench_profile_from_coupled_model_runs_board_and_capture() {
-    let mut travel: Vec<_> = travel_points(&["travel"])
+    let mut travel: Vec<_> = travel_points(&["travel"], 28)
         .into_iter()
         .filter(|p| p.setup.mode == ReadoutMode::Midpoint)
         .collect();
@@ -776,25 +786,40 @@ const PASSES_CHECK_ERROR_UM: f64 = 0.213;
 /// How far the board's control error may stray from it by quantization.
 const QUANTIZATION_UM: f64 = 0.01;
 
-/// The bench of docs/BENCH.md approached from both sides. The core rises
-/// over the 14 plateaus of `travel-passes` and comes back down standing
-/// `BACKLASH_UM` above each one, the material state carried throughout.
-/// The scale fit on the rising pass reads the true core position on both:
-/// the report's `up_minus_down_um` is −B within the scale error, and it is
-/// the difference of the board's own readings on the two approaches.
-#[test]
-fn bench_two_approaches_read_the_backlash_of_the_core() {
-    let backlash = BACKLASH_UM.to_string();
-    let travel: Vec<_> = travel_points(&["travel-passes", "--backlash-um", &backlash])
+/// Midpoint points of a `travel-passes` history in the order the core visits
+/// them.
+fn midpoint_passes(args: &[&str], count: usize) -> Vec<TravelPoint> {
+    let travel: Vec<_> = travel_points(args, 2 * count)
         .into_iter()
         .filter(|p| p.setup.mode == ReadoutMode::Midpoint)
         .collect();
-    assert_eq!(travel.len(), 28);
+    assert_eq!(travel.len(), count);
+    travel
+}
+
+/// A `travel-passes` history through the board, read by the mechanical
+/// scale of the board's first rising pass.
+struct TwoWayBench {
+    /// `mechanical-points` over the recording of the board without a scale.
+    report:   String,
+    /// Positions the board with the scale published in settled windows,
+    /// by plateau; a plateau whose core stands beyond the table is missing.
+    readings: BTreeMap<usize, Vec<f64>>,
+}
+
+/// Steps of the bench common to every `travel-passes` history, the material
+/// memory giving the profile of `generated_passes`. `scale_file` names the
+/// committed scale of the history in tests/data/: the board reads with
+/// `scale` once the generator output matches `committed_scale`.
+fn two_way_bench(
+    travel: &[TravelPoint],
+    temp: &Path,
+    scale_file: &str,
+    committed_scale: &str,
+    scale: impl FnOnce() -> MechanicalScale,
+) -> TwoWayBench {
     let setup = &travel[0].setup;
-    let directory = std::env::temp_dir().join(format!("lvdt-bench-passes-{}", std::process::id()));
-    fs::create_dir(&directory).unwrap();
-    let temp = TempDirectory(directory);
-    let path = |name: &str| temp.0.join(name);
+    let path = |name: &str| temp.join(name);
 
     // 1. The bench numbers of this history give its own firmware profile.
     let bench = measurements(setup, &front_end(setup));
@@ -809,7 +834,7 @@ fn bench_two_approaches_read_the_backlash_of_the_core() {
 
     // 2. The board reads every settled window as the model projects it, and
     // the capture recomputes all its lines and AGC decisions.
-    let (board, frames) = run_board(&travel, generated_passes::midpoint_profile().unwrap(), None);
+    let (board, frames) = run_board(travel, generated_passes::midpoint_profile().unwrap(), None);
     let mut worst: f64 = 0.;
     for (plateau, block, frame) in &frames {
         if !settled_window(&board, *block) || frame.reading.is_err() {
@@ -828,19 +853,29 @@ fn bench_two_approaches_read_the_backlash_of_the_core() {
     let captured = capture_from_port(&profile_args, blocks, &board.wire, &path("capture.adc"));
     assert!(captured.status.success(), "{captured:?}");
     let check = String::from_utf8(captured.stderr).unwrap();
+    // The decision after a window shows in the headers of blocks N+1 … N+3:
+    // a window ending in the last three blocks of the recording keeps it
+    // unchecked, see docs/ADC_REPLAY.md.
+    let cut = frames
+        .iter()
+        .filter(|(_, block, _)| *block as usize + 3 > blocks)
+        .count();
+    assert!(cut <= 1);
     assert!(
         check.contains(&format!(
             "board_lines matched={0} mismatched=0 unmatched=0 positions=0 other_axis=0 without_position={0}\n\
-             board_agc matched={0} steps={1} mismatched=0 unmatched=0 unresolved=0\n",
+             board_agc matched={1} steps={2} mismatched=0 unmatched={cut} unresolved=0\n",
             frames.len(),
+            frames.len() - cut,
             board.steps.len(),
         )),
         "{check}"
     );
 
     // 3. Plateaus from the recording, the longest piece of each. The plan
-    // names the plateau coordinate on both passes, as the bench operator
-    // does; the rising pass fits the table and every other plateau checks.
+    // names the plateau coordinate and the cycle on every pass, as the bench
+    // operator does; the rising pass of the first cycle fits the table and
+    // every other plateau checks.
     let profiled = |command: &str| {
         let mut command_line = Command::new(env!("CARGO_BIN_EXE_lvdt"));
         command_line
@@ -871,13 +906,13 @@ fn bench_two_approaches_read_the_backlash_of_the_core() {
     for (&plateau, [first, last]) in &pieces {
         let point = &travel[plateau];
         let (approach, role) = match point.pass {
-            TravelPass::Up if point.fit => ("up", "fit"),
+            TravelPass::Up if point.fit && point.cycle == TravelCycle(1) => ("up", "fit"),
             TravelPass::Up => ("up", "check"),
             _ => ("down", "check"),
         };
         plan.push_str(&format!(
-            "{} {approach} {first} {last} {role}\n",
-            point.plateau_um
+            "{} {approach} {first} {last} {role} {}\n",
+            point.plateau_um, point.cycle.0
         ));
     }
     fs::write(path("plateaus.txt"), &plan).unwrap();
@@ -902,16 +937,12 @@ fn bench_two_approaches_read_the_backlash_of_the_core() {
         .unwrap();
     assert!(rust.status.success(), "{rust:?}");
     assert_generated(
-        "mechanical_passes_midpoint.rs",
+        scale_file,
         &String::from_utf8(rust.stdout).unwrap(),
-        include_str!("data/mechanical_passes_midpoint.rs"),
+        committed_scale,
     );
-    let scale = generated_passes::mechanical_calibration().unwrap();
-    let (calibrated, located) = run_board(
-        &travel,
-        generated_passes::midpoint_profile().unwrap(),
-        Some(scale),
-    );
+    let scale = scale();
+    let (calibrated, located) = run_board(travel, generated_passes::midpoint_profile().unwrap(), Some(scale));
     assert!(calibrated.recording == board.recording);
     let mut mechanical_args = profile_args.to_vec();
     let table = path("travel.txt");
@@ -948,22 +979,6 @@ fn bench_two_approaches_read_the_backlash_of_the_core() {
         .collect();
     assert_eq!(live, host);
 
-    // 5. The rising checks of the report miss the core as in the history
-    // without backlash. The board reads where the core stood on both passes
-    // within that error. The down plateau at +70 µm leaves the core above
-    // the table: no position there.
-    let check_error = report
-        .lines()
-        .filter(|line| {
-            line.starts_with("plateau ") && line.contains(" approach=up ") && line.contains(" role=check ")
-        })
-        .map(|line| field(line, "error_um=").abs())
-        .fold(0f64, f64::max);
-    eprintln!("rising check error {check_error:.4} µm, without backlash and PGA {PASSES_CHECK_ERROR_UM} µm");
-    assert!(
-        (check_error - PASSES_CHECK_ERROR_UM).abs() < QUANTIZATION_UM,
-        "{check_error}"
-    );
     let mut readings: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
     for (plateau, block, frame) in &located {
         if settled_window(&calibrated, *block) {
@@ -972,7 +987,54 @@ fn bench_two_approaches_read_the_backlash_of_the_core() {
             }
         }
     }
-    let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+    TwoWayBench { report, readings }
+}
+
+/// Largest |error_um| of the rising check plateaus of cycle 1: how far the
+/// scale misses the core where the core stands on the plateau.
+fn rising_check_error(report: &str) -> f64 {
+    report
+        .lines()
+        .filter(|line| line.starts_with("plateau ") && line.contains(" approach=up cycle=1 role=check "))
+        .map(|line| field(line, "error_um=").abs())
+        .fold(0f64, f64::max)
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// The bench of docs/BENCH.md approached from both sides. The core rises
+/// over the 14 plateaus of `travel-passes` and comes back down standing
+/// `BACKLASH_UM` above each one, the material state carried throughout.
+/// The scale fit on the rising pass reads the true core position on both:
+/// the report's `up_minus_down_um` is −B within the scale error, and it is
+/// the difference of the board's own readings on the two approaches.
+#[test]
+fn bench_two_approaches_read_the_backlash_of_the_core() {
+    let backlash = BACKLASH_UM.to_string();
+    let travel = midpoint_passes(&["travel-passes", "--backlash-um", &backlash], 28);
+    let directory = std::env::temp_dir().join(format!("lvdt-bench-passes-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let temp = TempDirectory(directory);
+    let TwoWayBench { report, readings } = two_way_bench(
+        &travel,
+        &temp.0,
+        "mechanical_passes_midpoint.rs",
+        include_str!("data/mechanical_passes_midpoint.rs"),
+        || generated_passes::mechanical_calibration().unwrap(),
+    );
+
+    // 5. The rising checks of the report miss the core as in the history
+    // without backlash. The board reads where the core stood on both passes
+    // within that error. The down plateau at +70 µm leaves the core above
+    // the table: no position there.
+    let check_error = rising_check_error(&report);
+    eprintln!("rising check error {check_error:.4} µm, without backlash and PGA {PASSES_CHECK_ERROR_UM} µm");
+    assert!(
+        (check_error - PASSES_CHECK_ERROR_UM).abs() < QUANTIZATION_UM,
+        "{check_error}"
+    );
     let mut worst = 0f64;
     for (plateau, point) in travel.iter().enumerate() {
         match readings.get(&plateau) {
@@ -1027,6 +1089,163 @@ fn bench_two_approaches_read_the_backlash_of_the_core() {
         .unwrap();
     assert!(
         summary.starts_with("approach_summary coordinates=14 max_abs_up_minus_down_um=")
+            && summary.ends_with(" unreadable=1"),
+        "{summary}"
+    );
+}
+
+/// Drift of the core from one cycle of the repeatability bench to the
+/// next, µm.
+const CYCLE_OFFSET_UM: f64 = 3.;
+
+/// The bench of docs/BENCH.md run twice over a shortened travel: the seven
+/// fit coordinates and two checks, up and down with `BACKLASH_UM`, the second
+/// cycle standing `CYCLE_OFFSET_UM` higher, the material state carried
+/// through both. The scale of the first rising pass reads the true core on
+/// every pass. The report's repeatability over the two cycles of a plateau
+/// is the drift D, and the two approaches of each cycle differ by −B.
+#[test]
+fn bench_cycles_repeat_by_the_drift_of_the_core() {
+    let [backlash, offset] = [BACKLASH_UM, CYCLE_OFFSET_UM].map(|value| value.to_string());
+    let travel = midpoint_passes(
+        &[
+            "travel-passes",
+            "--cycles",
+            "2",
+            "--cycle-offset-um",
+            &offset,
+            "--backlash-um",
+            &backlash,
+            "--points",
+            "fit+2",
+        ],
+        36,
+    );
+    let directory = std::env::temp_dir().join(format!("lvdt-bench-cycles-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let temp = TempDirectory(directory);
+    let TwoWayBench { report, readings } = two_way_bench(
+        &travel,
+        &temp.0,
+        "mechanical_cycles_midpoint.rs",
+        include_str!("data/mechanical_cycles_midpoint.rs"),
+        || generated_cycles::mechanical_calibration().unwrap(),
+    );
+    eprintln!("{report}");
+
+    // 5. The board reads where the core stood on every pass and cycle within
+    // the scale error of the full travel, worst at the knee near −62 µm. The
+    // two checks of the shortened travel lie away from it. Every pass at
+    // +70 µm but the first rising one leaves the core above the table.
+    let check_error = rising_check_error(&report);
+    eprintln!("rising check error {check_error:.4} µm");
+    assert!(check_error <= PASSES_CHECK_ERROR_UM, "{check_error}");
+    let mut worst = 0f64;
+    for (plateau, point) in travel.iter().enumerate() {
+        match readings.get(&plateau) {
+            Some(values) => {
+                for x in values {
+                    worst = worst.max((x - point.position_um).abs());
+                }
+            }
+            None => {
+                assert!(
+                    point.plateau_um == 70. && (point.pass, point.cycle) != (TravelPass::Up, TravelCycle(1)),
+                    "{} µm {:?} {:?}: no settled position",
+                    point.position_um,
+                    point.pass,
+                    point.cycle
+                )
+            }
+        }
+    }
+    eprintln!("worst board reading against the core {worst:.4} µm");
+    assert!(worst <= PASSES_CHECK_ERROR_UM + QUANTIZATION_UM, "{worst}");
+
+    // The board's mean reading of a plateau, by coordinate, pass and cycle.
+    let board = |x: f64, pass: TravelPass, cycle: u32| {
+        let plateau = travel
+            .iter()
+            .position(|p| p.plateau_um == x && p.pass == pass && p.cycle == TravelCycle(cycle))
+            .unwrap();
+        readings.get(&plateau).map(|values| mean(values))
+    };
+    let approach = |line: &str| {
+        if line.contains(" approach=up ") {
+            TravelPass::Up
+        } else {
+            TravelPass::Down
+        }
+    };
+
+    // 6. The report's repeatability of a plateau over the two cycles is the
+    // board's and the drift D, the second cycle reading higher.
+    let mut compared = 0;
+    for line in report
+        .lines()
+        .filter(|line| line.starts_with("repeatability position_um="))
+    {
+        let x = field(line, "position_um=");
+        assert!(line.contains(" cycles=2"), "{line}");
+        let (Some(first), Some(second)) = (board(x, approach(line), 1), board(x, approach(line), 2)) else {
+            assert!(x == 70. && line.ends_with(" range=OutsideCalibration"), "{line}");
+            continue;
+        };
+        let range = field(line, "range_um=");
+        assert!(
+            (range - (second - first)).abs() < 0.005,
+            "{line}: board {first:+.6} {second:+.6}"
+        );
+        assert!((range - CYCLE_OFFSET_UM).abs() <= 2. * worst, "{line}");
+        compared += 1;
+    }
+    assert_eq!(compared, 16, "{report}");
+    let summary = report
+        .lines()
+        .find(|line| line.starts_with("repeatability_summary "))
+        .unwrap();
+    assert!(
+        summary.starts_with("repeatability_summary points=18 max_range_um=")
+            && summary.ends_with(" unreadable=2"),
+        "{summary}"
+    );
+
+    // 7. The two approaches differ by −B in each cycle, and so do the means
+    // over the cycles that the report compares.
+    for cycle in [1, 2] {
+        for x in [-70., -45., -33., -20., 0., 20., 38., 45.] {
+            let up = board(x, TravelPass::Up, cycle).unwrap();
+            let down = board(x, TravelPass::Down, cycle).unwrap();
+            assert!(
+                (up - down + BACKLASH_UM).abs() <= 2. * worst,
+                "{x} µm cycle {cycle}: up {up:+.6} down {down:+.6}"
+            );
+        }
+    }
+    let mut compared = 0;
+    for line in report
+        .lines()
+        .filter(|line| line.starts_with("approach position_um="))
+    {
+        let x = field(line, "position_um=");
+        if x == 70. {
+            assert!(line.ends_with(" up_minus_down=OutsideCalibration"), "{line}");
+            continue;
+        }
+        let difference = field(line, "up_minus_down_um=");
+        let [up, down] = [TravelPass::Up, TravelPass::Down]
+            .map(|pass| (board(x, pass, 1).unwrap() + board(x, pass, 2).unwrap()) / 2.);
+        assert!((difference - (up - down)).abs() < 0.005, "{line}");
+        assert!((difference + BACKLASH_UM).abs() <= 2. * worst, "{line}");
+        compared += 1;
+    }
+    assert_eq!(compared, 8, "{report}");
+    let summary = report
+        .lines()
+        .find(|line| line.starts_with("approach_summary "))
+        .unwrap();
+    assert!(
+        summary.starts_with("approach_summary coordinates=9 max_abs_up_minus_down_um=")
             && summary.ends_with(" unreadable=1"),
         "{summary}"
     );

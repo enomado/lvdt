@@ -50,13 +50,20 @@ pub enum TravelPass {
     Down,
 }
 
+/// Cycle of a `travel-passes` history counted from 1, as the cycle column of
+/// a `mechanical-points` plateau plan. A `travel` point is cycle 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TravelCycle(pub u32);
+
 /// One stationary position of a saturated travel sweep.
 pub struct TravelPoint {
     pub pass:        TravelPass,
+    pub cycle:       TravelCycle,
     /// Where the core stands.
     pub position_um: f64,
-    /// The plateau the travel meant to reach. It differs from `position_um`
-    /// only on the down pass of `travel-passes --backlash-um B`, by B.
+    /// The plateau the travel meant to reach. On `travel-passes` the core
+    /// of cycle k stands (k − 1)·D above it, `--cycle-offset-um D`, and on
+    /// the down pass B higher still, `--backlash-um B`.
     pub plateau_um:  f64,
     /// Part of the calibration table; the other positions only check it.
     pub fit:         bool,
@@ -72,18 +79,19 @@ pub struct TravelPoint {
     pub samples:     Vec<[f64; 2]>,
 }
 
-/// Travel points of the model run with `args`: `["travel"]`,
-/// `["travel-passes"]` or `["travel-passes", "--backlash-um", B]`.
-pub fn travel_points(args: &[&str]) -> Vec<TravelPoint> {
+/// The `count` travel points of the model run with `args`: `["travel"]`
+/// gives 28, `["travel-passes", options…]` gives 2 topologies × 2 directions
+/// × cycles × coordinates (`--points all` 14, `fit+2` 9).
+pub fn travel_points(args: &[&str], count: usize) -> Vec<TravelPoint> {
     let points = travel_records(&model_fixture(args));
-    assert_eq!(points.len(), if args == ["travel"] { 28 } else { 56 });
+    assert_eq!(points.len(), count, "{args:?}");
     assert!(points.iter().all(|p| p.samples.len() == LUT_LEN));
     points
 }
 
 /// Parses `travel` or `travel-passes` records. A `pass` record carries the
-/// direction as an extra third field and the plateau coordinate as the last
-/// one; the fields between match `travel`.
+/// direction as an extra third field and the plateau coordinate and the
+/// cycle as the last two; the fields between match `travel`.
 pub fn travel_records(text: &str) -> Vec<TravelPoint> {
     let mut points = Vec::<TravelPoint>::new();
     for line in text.lines() {
@@ -101,11 +109,18 @@ pub fn travel_records(text: &str) -> Vec<TravelPoint> {
         };
         assert_eq!(
             f.len(),
-            at + if pass == TravelPass::Independent { 8 } else { 9 },
+            at + if pass == TravelPass::Independent { 8 } else { 10 },
             "{line}"
         );
         points.push(TravelPoint {
             pass,
+            cycle: if pass == TravelPass::Independent {
+                TravelCycle(1)
+            } else {
+                let cycle = f[at + 9].parse().unwrap();
+                assert!(cycle >= 1, "{line}");
+                TravelCycle(cycle)
+            },
             position_um: number(at),
             plateau_um: if pass == TravelPass::Independent {
                 number(at)

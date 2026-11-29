@@ -8,8 +8,9 @@ from ferromagnetic_study import AmplitudeStep, advance_cycle
 from linear_reference import reference
 from midpoint_study import Circuit
 from physical_firmware_study import (
-    ADC_SAMPLES, INSIDE_PERIOD_STEP_OFFSETS, Case, FREQUENCY_HZ,
+    ADC_SAMPLES, INSIDE_PERIOD_STEP_OFFSETS, Case, FREQUENCY_HZ, TRAVEL_FIT_UM,
     excitation_transition, fundamental, sampled, solve, transition_adc_period, travel_passes,
+    travel_passes_arguments,
 )
 
 
@@ -279,11 +280,11 @@ class PhysicalFirmwareTests(unittest.TestCase):
         # Short travel for runtime: up through 0, 5 and 10 um, then down with
         # 5 um of backlash, the core at 15, 10 and 5 um.
         history = travel_passes("midpoint", backlash_um=5, xs=(0, 5, 10))
-        self.assertEqual([(d, plateau, case.x_um) for d, plateau, case, _, _ in history],
-                         [("up", 0, 0), ("up", 5, 5), ("up", 10, 10),
-                          ("down", 10, 15), ("down", 5, 10), ("down", 0, 5)])
+        self.assertEqual([(k, d, plateau, case.x_um) for k, d, plateau, case, _, _ in history],
+                         [(1, "up", 0, 0), (1, "up", 5, 5), (1, "up", 10, 10),
+                          (1, "down", 10, 15), (1, "down", 5, 10), (1, "down", 0, 5)])
         ratio = {(d, case.x_um): fundamental(v[0] for v in values)/fundamental(v[1] for v in values)
-                 for d, _, case, values, _ in history}
+                 for _, d, _, case, values, _ in history}
         # The core reached from above reads as the core reached from below at
         # the same position: the history leaves only the convergence error.
         for x in (5, 10):
@@ -291,6 +292,40 @@ class PhysicalFirmwareTests(unittest.TestCase):
         # The down plateau 5 um reads the core 5 um higher.
         shift = abs(ratio["down", 10] - ratio["up", 5])
         self.assertGreater(shift, 0.2*abs(ratio["up", 5]))
+
+    def test_travel_passes_cycles_drift_the_core_and_keep_the_history(self):
+        # Two cycles over 0, 5 and 10 um with 2 um of backlash; the second
+        # cycle stands 5 um higher, so it revisits 5 and 10 um on the way up
+        # and 7 and 12 um on the way down after the material went through
+        # the whole first cycle.
+        history = travel_passes("midpoint", backlash_um=2, xs=(0, 5, 10), cycles=2,
+                                cycle_offset_um=5)
+        self.assertEqual([(k, d, plateau, case.x_um) for k, d, plateau, case, _, _ in history],
+                         [(1, "up", 0, 0), (1, "up", 5, 5), (1, "up", 10, 10),
+                          (1, "down", 10, 12), (1, "down", 5, 7), (1, "down", 0, 2),
+                          (2, "up", 0, 5), (2, "up", 5, 10), (2, "up", 10, 15),
+                          (2, "down", 10, 17), (2, "down", 5, 12), (2, "down", 0, 7)])
+        ratio = {(k, case.x_um): fundamental(v[0] for v in values)/fundamental(v[1] for v in values)
+                 for k, _, _, case, values, _ in history}
+        # The second cycle reads as the first at the same core position: the
+        # history of the first cycle leaves only the convergence error.
+        for x in (5, 7, 10, 12):
+            self.assertLess(abs(ratio[2, x] - ratio[1, x]), 1e-6*abs(ratio[1, x]))
+        # The same plateau of the second cycle reads the core 5 um higher.
+        shift = abs(ratio[2, 5] - ratio[1, 0])
+        self.assertGreater(shift, 0.2*abs(ratio[2, 5]))
+
+    def test_travel_passes_options(self):
+        self.assertEqual(travel_passes_arguments([]), {})
+        self.assertEqual(
+            travel_passes_arguments(["--cycles", "2", "--cycle-offset-um", "-1.5",
+                                     "--backlash-um", "2", "--points", "fit+2"]),
+            {"cycles": 2, "cycle_offset_um": -1.5, "backlash_um": 2.0,
+             "xs": (*TRAVEL_FIT_UM, -33, 38)})
+        for bad in (["--cycles"], ["--cycles", "0"], ["--cycles", "1.5"], ["--points", "fit"],
+                    ["--backlash-um", "nan"], ["--cycles", "2", "--cycles", "3"], ["--depth", "1"]):
+            with self.assertRaises(SystemExit, msg=bad):
+                travel_passes_arguments(bad)
 
 
 if __name__ == "__main__":
