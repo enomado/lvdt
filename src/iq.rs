@@ -12,7 +12,8 @@ use crate::lut::{
 /// false‑positive, и при этом любое реальное full‑scale насыщение поймается.
 pub const RAIL_MARGIN: u16 = 2;
 
-const ADC_FULL_SCALE: u16 = 4095;
+/// Наибольший код 12-битного ADC: выборка входа лежит в 0…4095.
+pub const ADC_FULL_SCALE: u16 = 4095;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Iq {

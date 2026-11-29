@@ -266,3 +266,53 @@ fn captures_firmware_stream_from_port_and_file_and_matches_replay() {
     assert!(String::from_utf8_lossy(&wrong_axis.stderr).contains("ожидается midpoint-ratio"));
     assert!(!temp.0.join("wrong-axis.adc").exists());
 }
+
+/// A measurement file outside the bench limits stops `midpoint-profile` and
+/// `adc-capture --profile` alike, and the capture refuses before it opens the
+/// port: the error is the field's, not the missing port's, and no recording
+/// appears. The fields are parsed in order, so the phase in turns rather than
+/// radians fails before the absent remaining fields.
+#[test]
+fn capture_refuses_profile_outside_bench_limits_before_opening_port() {
+    let directory = std::env::temp_dir().join(format!("lvdt-capture-limits-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let temp = TempDirectory(directory);
+    let bench = temp.0.join("bench.txt");
+    fs::write(
+        &bench,
+        "format = lvdt-midpoint-v1\nsignal_channel = A\noutput_polarity = normal\n\
+         normalization = reference_ratio\npositive_phase_rad = 6.2\n",
+    )
+    .unwrap();
+    let reason = "поле positive_phase_rad: угол 6.2 рад вне [−π, π]";
+
+    let profile = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .arg("midpoint-profile")
+        .arg(&bench)
+        .output()
+        .unwrap();
+    assert!(!profile.status.success());
+    assert!(profile.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&profile.stderr).contains(reason),
+        "{profile:?}"
+    );
+
+    let recording = temp.0.join("capture.adc");
+    let capture = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["adc-capture", "midpoint", "--profile"])
+        .arg(&bench)
+        .arg("--port")
+        .arg(temp.0.join("no-such-port"))
+        .args(["--blocks", "1"])
+        .arg(&recording)
+        .output()
+        .unwrap();
+    assert!(!capture.status.success());
+    let stderr = String::from_utf8_lossy(&capture.stderr);
+    assert!(
+        stderr.contains(reason) && !stderr.contains("no-such-port"),
+        "{stderr}"
+    );
+    assert!(!recording.exists());
+}
