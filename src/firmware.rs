@@ -16,6 +16,7 @@ use crate::iq::{
 use crate::lut::IQ_AMPLITUDE;
 use crate::measurement::{
     AmplifiedMidpoint,
+    ConfigurationError,
     DiagnosticEvidence,
     ElectricalReading,
     ExcitationEvidence,
@@ -32,6 +33,7 @@ use crate::measurement::{
     Readout,
     SensorIntegrity,
     SeparateReading,
+    VoltsPerAdcCount,
 };
 use crate::pga::PgaGain;
 use crate::readout_config::{
@@ -68,6 +70,7 @@ pub struct MidpointProfile {
     normalization: MidpointNormalization,
     polarity:      Polarity,
     phases:        [[Option<PhaseCalibration>; 6]; 6],
+    pga_scales:    Option<[[VoltsPerAdcCount; 6]; 2]>,
 }
 
 impl MidpointProfile {
@@ -77,6 +80,7 @@ impl MidpointProfile {
             normalization,
             polarity,
             phases: [[None; 6]; 6],
+            pga_scales: None,
         }
     }
 
@@ -86,11 +90,35 @@ impl MidpointProfile {
         self.phases[a.as_bits() as usize][b.as_bits() as usize] = Some(phase);
     }
 
-    fn readout(self, window: &MeasuredWindow) -> Result<Readout, ReadoutError> {
-        let phase = self.phases[window.gain_a.as_bits() as usize][window.gain_b.as_bits() as usize]
-            .ok_or(ReadoutError::PhaseUncalibrated)?;
+    /// Scales in `PgaGain::ALL` order, with the base volts/count multiplied
+    /// by nominal/actual PGA. The readout divides by nominal PGA as usual,
+    /// removing actual PGA from both the fundamental and the RMS residual.
+    pub fn set_pga_scales(
+        &mut self,
+        a: [VoltsPerAdcCount; 6],
+        b: [VoltsPerAdcCount; 6],
+    ) -> Result<(), ConfigurationError> {
+        for (index, gain) in PgaGain::ALL.into_iter().enumerate() {
+            for scale in [a[index], b[index]] {
+                if !scale.0.is_finite() || scale.0 / f32::from(gain.as_num()) <= 0.0 {
+                    return Err(ConfigurationError::InvalidScale);
+                }
+            }
+        }
+        self.pga_scales = Some([a, b]);
+        Ok(())
+    }
+
+    fn readout(&self, window: &MeasuredWindow) -> Result<Readout, ReadoutError> {
+        let a = window.gain_a.as_bits() as usize;
+        let b = window.gain_b.as_bits() as usize;
+        let phase = self.phases[a][b].ok_or(ReadoutError::PhaseUncalibrated)?;
+        let inputs = match &self.pga_scales {
+            Some([scales_a, scales_b]) => self.inputs.with_pga_scales(scales_a[a], scales_b[b]),
+            None => self.inputs,
+        };
         Ok(Readout::Midpoint(AmplifiedMidpoint::new(
-            self.inputs,
+            inputs,
             phase,
             self.polarity,
             self.normalization,
@@ -187,6 +215,7 @@ impl Firmware {
             ReadoutMode::Separate => Ok(self.separate),
             ReadoutMode::Midpoint => {
                 self.midpoint
+                    .as_ref()
                     .ok_or(ReadoutError::MidpointSetup)
                     .and_then(|profile| profile.readout(&window))
             }

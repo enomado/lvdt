@@ -2,7 +2,9 @@
 //! Firmware::push (64 periods, live PGA) -> electrical reading -> OLED text.
 //! Ideal monitor/bias/gain fixtures are not a board profile or sensor fit.
 
+use std::fs;
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{
     Command,
     Stdio,
@@ -634,6 +636,10 @@ fn replay_capture(setup: &ReadoutSetup, recording: &[u8]) -> String {
     } else {
         command.arg("separate");
     }
+    replay_stdin(&mut command, recording)
+}
+
+fn replay_stdin(command: &mut Command, recording: &[u8]) -> String {
     let mut child = command
         .args(["--block-gains", "-"])
         .stdin(Stdio::piped())
@@ -650,6 +656,218 @@ fn replay_capture(setup: &ReadoutSetup, recording: &[u8]) -> String {
     );
     sent.unwrap();
     String::from_utf8(output.stdout).unwrap()
+}
+
+struct MeasurementFile(PathBuf);
+
+impl Drop for MeasurementFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BenchStage {
+    gain:  f64,
+    shift: usize,
+}
+
+#[test]
+fn bench_profile_replays_signed_coupled_model() {
+    let path = MeasurementFile(std::env::temp_dir().join(format!("lvdt-bench-{}.txt", std::process::id())));
+    let generate = |text: &str| {
+        fs::write(&path.0, text).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_lvdt"))
+            .arg("midpoint-profile")
+            .arg(&path.0)
+            .output()
+            .unwrap()
+    };
+    for measured in [false, true] {
+        let setup = &case(if measured { "midpoint_swap" } else { "midpoint_10" }).setup;
+        let signal = usize::from(setup.swap);
+        let stages = [0, 1].map(|channel| {
+            PgaGain::ALL.map(|nominal| {
+                let index = nominal.as_bits() as usize;
+                let (ratio, shift) = if measured {
+                    // Distinguish both channels and stages. An integer time
+                    // rotation applies the declared phase to the full waveform.
+                    (
+                        1.10 - 0.3 * channel as f64 + 0.02 * index as f64,
+                        3 * channel + 2 * index,
+                    )
+                } else {
+                    (1.0, 0)
+                };
+                BenchStage {
+                    gain: f64::from(nominal.as_num()) * ratio,
+                    shift,
+                }
+            })
+        });
+        let channel_name = if setup.swap { "B" } else { "A" };
+        let output_polarity = if measured { "inverted" } else { "normal" };
+        let residual_limit = if measured { 0.009 } else { 0.04 };
+        let mut measurements = format!(
+            "format = lvdt-midpoint-v1\nsignal_channel = {channel_name}\noutput_polarity = {output_polarity}\n\
+             normalization = reference_ratio\npositive_phase_rad = {}\n\
+             signal.max_residual_rms_v = {residual_limit}\nreference.max_residual_rms_v = 0.04\n\
+             reference.min_peak_v = 0.0001\n",
+            setup.phase,
+        );
+        let polarities = if measured { [1., -1.] } else { [1., 1.] };
+        for (channel, name) in ['a', 'b'].into_iter().enumerate() {
+            let scale = 3.3 / 4096. / setup.fixed[channel];
+            let polarity = if polarities[channel] < 0. {
+                "inverted"
+            } else {
+                "normal"
+            };
+            measurements.push_str(&format!(
+                "{name}.volts_per_count = {scale}\n{name}.polarity = {polarity}\n"
+            ));
+            for (nominal, stage) in PgaGain::ALL.into_iter().zip(stages[channel]) {
+                let nominal = nominal.as_num();
+                let phase = std::f64::consts::TAU * stage.shift as f64 / LUT_LEN as f64;
+                measurements.push_str(&format!(
+                    "{name}.pga.{nominal}.gain = {}\n{name}.pga.{nominal}.phase_rad = {phase}\n",
+                    stage.gain,
+                ));
+            }
+        }
+        let generated = generate(&measurements);
+        assert!(generated.status.success(), "{generated:?}");
+        let code = String::from_utf8(generated.stdout).unwrap();
+        assert!(code.contains("pub fn midpoint_profile()"));
+        assert_eq!(code.matches("profile.set_phase(").count(), 36);
+
+        let cases = [
+            "midpoint_-10",
+            "midpoint_0",
+            "midpoint_10",
+            "midpoint_load",
+            "midpoint_reverse",
+        ];
+        let mut recording = Vec::new();
+        let mut block = 0u32;
+        for (index, name) in cases
+            .into_iter()
+            .enumerate()
+            .chain(measured.then_some((5, "midpoint_0")))
+        {
+            let stimulus = case(name);
+            let mut gains = if index % 2 == 0 {
+                [PgaGain::X2, PgaGain::X4]
+            } else {
+                [PgaGain::X4, PgaGain::X8]
+            };
+            if setup.swap {
+                gains.swap(0, 1);
+            }
+            let [a, b] = gains;
+            let pga = Pga::new(a, b);
+            let acquired = [0, 1].map(|ch| stages[ch][gains[ch].as_bits() as usize]);
+            let fixed = [0, 1].map(|ch| {
+                setup.fixed[ch] * acquired[ch].gain / f64::from(gains[ch].as_num()) * polarities[ch]
+            });
+            let samples: [[f64; 2]; LUT_LEN] = std::array::from_fn(|k| {
+                [0, 1].map(|ch| {
+                    let original = ch ^ signal;
+                    let k = (k + acquired[ch].shift) % LUT_LEN;
+                    let dc = if index == cases.len() && ch == signal {
+                        0.01
+                    } else {
+                        0.
+                    };
+                    stimulus.samples[k][original] + dc
+                })
+            });
+            let words = adc_words(&pga, fixed, &samples, 0, 0., 0.);
+            for _ in 0..66 {
+                block += 1;
+                recording.extend(block.to_le_bytes());
+                recording.extend(gains.map(PgaGain::as_num));
+                for word in words {
+                    recording.extend(word.to_le_bytes());
+                }
+            }
+        }
+
+        let stdout = replay_stdin(
+            Command::new(env!("CARGO_BIN_EXE_lvdt"))
+                .args(["adc-replay", "midpoint", "--profile"])
+                .arg(&path.0),
+            &recording,
+        );
+        let frames: Vec<_> = stdout.lines().collect();
+        assert_eq!(frames.len(), cases.len() + usize::from(measured), "{stdout}");
+        let mut max_error: f64 = 0.;
+        for (index, (line, name)) in frames.iter().zip(cases).enumerate() {
+            let number = (index + 1) * 66;
+            assert!(line.starts_with(&format!("frame block={number} sequence={number} mode=Midpoint ")));
+            let value = |key| {
+                line.split_whitespace()
+                    .find_map(|field| field.strip_prefix(key))
+                    .unwrap_or_else(|| panic!("{name}: {line}"))
+                    .parse::<f64>()
+                    .unwrap()
+            };
+            let actual = [value("ratio="), value("quadrature=")];
+            let sign = if measured { -1. } else { 1. };
+            let expected = case(name).expected.map(|component| sign * component);
+            let error = (actual[0] - expected[0]).hypot(actual[1] - expected[1]);
+            max_error = max_error.max(error);
+            assert!(error < 0.00035, "{name} {actual:?} != {expected:?}");
+        }
+        eprintln!("bench profile signal {channel_name}: max MI/MQ error {max_error:.8e}");
+        if measured {
+            let line = frames.last().unwrap();
+            assert!(line.contains("channel: B, fault: ExcessResidual"), "{line}");
+        } else {
+            for (from, to, problem) in [
+                (
+                    "b.pga.64.phase_rad = 0\n",
+                    "",
+                    "не заполнено поле b.pga.64.phase_rad",
+                ),
+                ("a.pga.2.gain = 2", "a.pga.2.gain = 0", "поле a.pga.2.gain"),
+                (
+                    "reference.min_peak_v = 0.0001",
+                    "reference.min_peak_v = 0",
+                    "поле reference.min_peak_v",
+                ),
+                (
+                    "signal.max_residual_rms_v = 0.04",
+                    "signal.max_residual_rms_v = -1",
+                    "поле signal.max_residual_rms_v",
+                ),
+                (
+                    "a.pga.2.phase_rad = 0",
+                    "a.pga.2.phase_rad = NaN",
+                    "поле a.pga.2.phase_rad",
+                ),
+                (
+                    "a.pga.2.phase_rad = 0",
+                    "a.pga.2.phase_rad = 0\na.pga.2.phase_rad = 0",
+                    "поле a.pga.2.phase_rad повторяется",
+                ),
+                (
+                    "a.pga.2.phase_rad = 0",
+                    "a.pga.2.phase_rad = 0\na.phase = 0",
+                    "неизвестное поле a.phase",
+                ),
+            ] {
+                assert!(measurements.contains(from));
+                let invalid = generate(&measurements.replacen(from, to, 1));
+                assert!(!invalid.status.success());
+                assert!(invalid.stdout.is_empty());
+                assert!(
+                    String::from_utf8_lossy(&invalid.stderr).contains(problem),
+                    "{invalid:?}"
+                );
+            }
+        }
+    }
 }
 
 // Project the original ADC codes over the entire window with analytic

@@ -338,6 +338,16 @@ impl MidpointInputs {
         })
     }
 
+    pub(crate) fn with_pga_scales(mut self, a: VoltsPerAdcCount, b: VoltsPerAdcCount) -> Self {
+        for input in [&mut self.signal, &mut self.reference] {
+            input.volts_per_count = match input.channel {
+                InputChannel::A => a,
+                InputChannel::B => b,
+            };
+        }
+        self
+    }
+
     /// Calibrate at a known positive electrical response, away from the null.
     /// Input polarity is already applied; output polarity remains a separate
     /// choice of coordinate direction. Store/reuse this phase, never learn it

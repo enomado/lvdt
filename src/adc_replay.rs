@@ -49,7 +49,10 @@ use lvdt::sampling::{
 };
 use lvdt::usb_cdc::MIXED_GAIN_FLAG;
 
+use crate::bench_profile;
+
 pub const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> [калибровка] <gain-a gain-b|--block-gains> <файл|->\n\
+                     Для midpoint: --profile <файл-измерений>. Формат в docs/BENCH_PROFILE.md.\n\
                      Для midpoint-synthetic: --synthetic-calibration <вольт-на-отсчёт-A> <вольт-на-отсчёт-B> <фаза-в-радианах>.\n\
                      Ступени PGA: 2, 4, 8, 16, 32, 64. Дефис читает stdin. Формат и пример в docs/ADC_REPLAY.md.";
 
@@ -136,7 +139,21 @@ impl ReplayMode {
         };
         let (mode, profile, rest) = match mode.to_str() {
             Some("separate") => (ReadoutMode::Separate, None, rest),
-            Some("midpoint") => (ReadoutMode::Midpoint, readout_config::midpoint_profile(), rest),
+            Some("midpoint") => {
+                match rest {
+                    [option, path, recording @ ..] if option == "--profile" => {
+                        (
+                            ReadoutMode::Midpoint,
+                            Some(bench_profile::load(Path::new(path))?),
+                            recording,
+                        )
+                    }
+                    [option] if option == "--profile" => {
+                        return Err("--profile: укажите файл измерений".into());
+                    }
+                    _ => (ReadoutMode::Midpoint, readout_config::midpoint_profile(), rest),
+                }
+            }
             Some("midpoint-synthetic") => {
                 let (profile, rest) = synthetic_profile(rest)?;
                 (ReadoutMode::Midpoint, Some(profile), rest)

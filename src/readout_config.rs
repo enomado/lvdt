@@ -33,9 +33,8 @@ pub fn separate_readout() -> Readout {
     )
 }
 
-/// Populate only after declaring the measured monitor route, A/B roles,
-/// volts/count including fixed gains/dividers, polarities, absolute residual
-/// limits and off-null phase for each used PGA pair. See docs/MIDPOINT.md.
+/// Generate from bench measurements with `lvdt midpoint-profile`.
+/// See docs/BENCH_PROFILE.md for the required monitor route and calibration.
 /// No independent sensor continuity source is implemented on this board.
 pub fn midpoint_profile() -> Option<MidpointProfile> {
     None
