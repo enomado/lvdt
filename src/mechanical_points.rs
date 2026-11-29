@@ -225,11 +225,13 @@ struct Collected {
 
 /// Per-plateau mean of settled readouts.
 struct Summary {
-    mean:    ElectricalValue,
+    mean:      ElectricalValue,
     /// max − min of the settled readouts.
-    spread:  f64,
-    frames:  usize,
-    invalid: usize,
+    spread:    f64,
+    /// Largest distance of a settled readout from the mean.
+    deviation: f64,
+    frames:    usize,
+    invalid:   usize,
 }
 
 struct Collector<'a> {
@@ -312,9 +314,11 @@ impl Collector<'_> {
                 ));
                 continue;
             }
+            let mean = values.iter().sum::<f64>() / values.len() as f64;
             summaries.push(Summary {
-                mean: ElectricalValue(values.iter().sum::<f64>() / values.len() as f64),
+                mean: ElectricalValue(mean),
                 spread,
+                deviation: (high - mean).max(mean - low),
                 frames: values.len(),
                 invalid: collected.invalid,
             });
@@ -475,6 +479,31 @@ fn observe(
     Ok(())
 }
 
+/// Excess beyond the endpoint means that still covers every settled window
+/// of the two outermost fit plateaus: their largest deviation from the mean
+/// plus the 5·10⁻⁷ rounding of the printed mean, rounded up to the printed
+/// six decimals with one more unit for the decimal round trip. None if both
+/// endpoint plateaus read alike in every window; the printed-endpoint rule
+/// of the calibration then covers the rounding.
+fn end_tolerance(plan: &PlateauPlan, summaries: &[Summary]) -> Option<f64> {
+    let fit = || {
+        plan.plateaus
+            .iter()
+            .zip(summaries)
+            .filter(|(p, _)| p.role == Role::Fit)
+    };
+    let ends = [
+        fit().min_by(|a, b| a.0.position.0.total_cmp(&b.0.position.0)),
+        fit().max_by(|a, b| a.0.position.0.total_cmp(&b.0.position.0)),
+    ];
+    let deviation = ends
+        .into_iter()
+        .flatten()
+        .map(|(_, summary)| summary.deviation)
+        .fold(0., f64::max);
+    (deviation > 0.).then(|| ((deviation + 5e-7) * 1e6).ceil() / 1e6 + 1e-6)
+}
+
 /// Table text in the `lvdt-mechanical-v1` format. Means are printed with
 /// six decimals like `adc-replay` frames, so a plateau of one window gives
 /// the line that would be copied from the replay by hand.
@@ -483,6 +512,9 @@ fn table(axis: Axis, plan: &PlateauPlan, summaries: &[Summary]) -> String {
     if let Some(degree) = &plan.degree {
         text.push(' ');
         text.push_str(degree);
+    }
+    if let Some(tolerance) = end_tolerance(plan, summaries) {
+        text.push_str(&format!(" end_tolerance={tolerance:.6}"));
     }
     text.push_str("\n# mechanical-points: среднее установившихся окон площадок fit\n");
     for (plateau, summary) in plan.plateaus.iter().zip(summaries) {

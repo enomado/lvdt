@@ -247,23 +247,26 @@ fn sign_changes(coefficients: &[f64], low: f64, high: f64) -> Vec<f64> {
 }
 
 pub struct Calibration {
-    axis:         Axis,
-    degree:       Degree,
-    curve:        Polynomial,
+    axis:          Axis,
+    degree:        Degree,
+    curve:         Polynomial,
     /// Monotone interval of `curve` used for inversion, and its direction.
-    domain:       [Normalized; 2],
-    direction:    f64,
+    domain:        [Normalized; 2],
+    direction:     f64,
     /// Electrical range accepted for a position: the measured endpoint
     /// readouts. `image` is the curve's range over `domain`; it contains
     /// [low, high] by the check in `fit`.
-    low:          ElectricalValue,
-    high:         ElectricalValue,
-    image:        [ElectricalValue; 2],
-    max_error:    Micrometers,
+    low:           ElectricalValue,
+    high:          ElectricalValue,
+    image:         [ElectricalValue; 2],
+    /// Accepted excess beyond [low, high]: the scatter of live windows
+    /// around an endpoint mean. `image` contains the widened range.
+    end_tolerance: ElectricalValue,
+    max_error:     Micrometers,
     /// Maximum inversion error of the best straight line through the same
     /// points: the nonlinearity that a higher degree removes.
-    linear_error: Micrometers,
-    count:        usize,
+    linear_error:  Micrometers,
+    count:         usize,
 }
 
 impl Calibration {
@@ -288,20 +291,39 @@ impl Calibration {
             Some(["lvdt-mechanical-v1", "midpoint-peak-v"]) => Axis::MidpointPeakVolts,
             _ => return Err("ожидался заголовок lvdt-mechanical-v1 с типом электрического отсчёта".into()),
         };
-        let degree = match header[2..] {
-            [] => Degree(1),
-            [field] => {
-                field
-                    .strip_prefix("degree=")
-                    .and_then(|value| value.parse::<usize>().ok())
-                    .filter(|&degree| (1..=MAX_DEGREE).contains(&degree))
+        let mut degree = None;
+        let mut end_tolerance = None;
+        for &field in &header[2..] {
+            let (repeated, name) = if let Some(value) = field.strip_prefix("degree=") {
+                let value = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|degree| (1..=MAX_DEGREE).contains(degree))
                     .map(Degree)
                     .ok_or(format!(
                         "в заголовке ожидалось degree=N с N от 1 до {MAX_DEGREE}, получено {field}"
-                    ))?
+                    ))?;
+                (degree.replace(value).is_some(), "degree")
+            } else if let Some(value) = field.strip_prefix("end_tolerance=") {
+                let value = parse_finite(value)
+                    .filter(|tolerance| *tolerance >= 0.)
+                    .map(ElectricalValue)
+                    .ok_or(format!(
+                        "end_tolerance должен быть конечным неотрицательным числом, получено {field}"
+                    ))?;
+                (end_tolerance.replace(value).is_some(), "end_tolerance")
+            } else {
+                return Err(format!(
+                    "неизвестное поле заголовка {field}: допустимы degree=N с N от 1 до {MAX_DEGREE} \
+                     и end_tolerance=<отсчёт>"
+                ));
+            };
+            if repeated {
+                return Err(format!("повтор поля {name} в заголовке"));
             }
-            _ => return Err("лишние поля в заголовке lvdt-mechanical-v1".into()),
-        };
+        }
+        let degree = degree.unwrap_or(Degree(1));
+        let end_tolerance = end_tolerance.unwrap_or(ElectricalValue(0.));
         let mut points = Vec::new();
         for (line, text) in lines {
             let mut fields = text.split_whitespace();
@@ -317,7 +339,19 @@ impl Calibration {
                 response: ElectricalValue(response),
             });
         }
-        Self::fit(axis, degree, &mut points)
+        let mut calibration = Self::fit(axis, degree, &mut points)?;
+        // Readouts up to the tolerance beyond an endpoint still invert on
+        // the monotone domain, so they extrapolate a little past the travel.
+        if !(calibration.image[0].0 <= calibration.low.0 - end_tolerance.0
+            && calibration.high.0 + end_tolerance.0 <= calibration.image[1].0)
+        {
+            return Err(format!(
+                "end_tolerance={} выходит за участок монотонности полинома",
+                end_tolerance.0
+            ));
+        }
+        calibration.end_tolerance = end_tolerance;
+        Ok(calibration)
     }
 
     fn fit(axis: Axis, degree: Degree, points: &mut [Point]) -> Result<Self, String> {
@@ -375,6 +409,7 @@ impl Calibration {
             low,
             high,
             image,
+            end_tolerance: ElectricalValue(0.),
             max_error: Micrometers(0.),
             linear_error: Micrometers(0.),
             count: points.len(),
@@ -465,6 +500,9 @@ impl Calibration {
         if self.degree != Degree(1) {
             write!(out, " linear_max_fit_error_um={:.9e}", self.linear_error.0)?;
         }
+        if self.end_tolerance.0 > 0. {
+            write!(out, " end_tolerance={:.9e}", self.end_tolerance.0)?;
+        }
         writeln!(out)
     }
 
@@ -472,9 +510,10 @@ impl Calibration {
         if !(self.image[0].0 <= response.0 && response.0 <= self.image[1].0) {
             return false;
         }
-        let edge = if response.0 < self.low.0 {
+        let tolerance = self.end_tolerance.0;
+        let edge = if response.0 < self.low.0 - tolerance {
             self.low
-        } else if response.0 > self.high.0 {
+        } else if response.0 > self.high.0 + tolerance {
             self.high
         } else {
             return true;
@@ -594,7 +633,17 @@ mod tests {
             (" degree=6", "0 0\n1 1\n2 2", "degree=N"),
             (" degree=0", "0 0\n1 1\n2 2", "degree=N"),
             (" cubic", "0 0\n1 1\n2 2", "degree=N"),
-            (" degree=2 x", "0 0\n1 1\n2 2", "лишние поля"),
+            (" degree=2 x", "0 0\n1 1\n2 2", "неизвестное поле заголовка x"),
+            (" degree=1 degree=1", "0 0\n1 1\n2 2", "повтор поля degree"),
+            (" end_tolerance=-0.1", "0 0\n1 1\n2 2", "конечным неотрицательным"),
+            (" end_tolerance=NaN", "0 0\n1 1\n2 2", "конечным неотрицательным"),
+            (
+                " end_tolerance=0.1 degree=1 end_tolerance=0.2",
+                "0 0\n1 1\n2 2",
+                "повтор поля end_tolerance",
+            ),
+            // Inversion of the line e = x on −1…1 reaches ±3 at most.
+            (" end_tolerance=2.5", "-1 -1\n0 0\n1 1", "выходит за участок"),
             // Monotone points, but the best quadratic turns back inside the
             // travel: its vertex lies between the last two coordinates.
             (" degree=2", "0 0\n1 10\n2 10.1\n3 10.2", "немонотонен"),
@@ -623,5 +672,29 @@ mod tests {
         let small =
             Calibration::parse("lvdt-mechanical-v1 midpoint-peak-v\n-1 -1e-10\n0 0\n1 1e-10").unwrap();
         assert!(!small.contains(ElectricalValue(1e-9)));
+    }
+
+    #[test]
+    fn end_tolerance_widens_both_ends_and_extrapolates_the_curve() {
+        let fit =
+            Calibration::parse("lvdt-mechanical-v1 separate-ratio end_tolerance=0.001\n-1 -0.1\n0 0\n1 0.1")
+                .unwrap();
+        for (response, position) in [(0.1009, 1.009), (-0.1009, -1.009)] {
+            let reading = fit.reading(ElectricalValue(response)).unwrap();
+            assert!((reading.0 - position).abs() < 1e-9, "{}", reading.0);
+        }
+        assert!(fit.reading(ElectricalValue(0.1011)).is_none());
+        assert!(fit.reading(ElectricalValue(-0.1011)).is_none());
+        // The largest accepted excess stays inside the extrapolation limit.
+        let wide =
+            Calibration::parse("lvdt-mechanical-v1 separate-ratio end_tolerance=2\n-1 -1\n0 0\n1 1").unwrap();
+        assert!((wide.reading(ElectricalValue(3.)).unwrap().0 - 3.).abs() < 1e-9);
+        let mut summary = Vec::new();
+        fit.write_summary(&mut summary).unwrap();
+        assert!(
+            String::from_utf8(summary)
+                .unwrap()
+                .ends_with(" end_tolerance=1.000000000e-3\n")
+        );
     }
 }

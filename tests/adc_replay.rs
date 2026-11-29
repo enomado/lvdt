@@ -491,6 +491,90 @@ fn draft_blocks(draft: &str) -> Vec<[u32; 2]> {
 }
 
 #[test]
+fn every_window_of_a_noisy_endpoint_plateau_reads_within_end_tolerance() {
+    // Fit plateaus of 600 blocks every 20 µm on ±40 µm, then a check plateau
+    // 1.5 µm past the upper end. The core jitters by ±0.05 µm in 50-block
+    // steps, so the windows of one plateau read differently and about half
+    // of them fall beyond its mean.
+    let jitter = |block: u32| 0.05 * (f64::from(block / 50 % 3) - 1.);
+    let coordinates = [-40., -20., 0., 20., 40., 41.5];
+    let mut bytes = Vec::new();
+    let mut plan = String::from("lvdt-plateaus-v1\n");
+    for (index, x) in coordinates.into_iter().enumerate() {
+        let first = 1 + 600 * index as u32;
+        let last = first + 599;
+        record_position(&mut bytes, first..=last, |block| x + jitter(block));
+        let role = if x == 41.5 { "check" } else { "fit" };
+        plan.push_str(&format!("{x} up {first} {last} {role}\n"));
+    }
+    let (output, table) = mechanical_points("noisy", &plan, "0.01", &bytes);
+    assert!(output.status.success(), "{output:?}");
+    let table = table.unwrap();
+    let header = table.lines().next().unwrap();
+    let tolerance = field(header, "end_tolerance=");
+    assert!(tolerance > 0., "{table}");
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        report.contains(&format!(" end_tolerance={tolerance:.9e}")),
+        "{report}"
+    );
+    let beyond = report.lines().find(|l| l.contains("position_um=41.5 ")).unwrap();
+    assert!(beyond.ends_with(" reading=OutsideCalibration"), "{beyond}");
+
+    // Live windows through `adc-replay --mechanical` with this table, and
+    // with the same table without the tolerance.
+    let path = std::env::temp_dir().join(format!("lvdt-noisy-table-{}.txt", std::process::id()));
+    let windows = |table: &str| {
+        std::fs::write(&path, table).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+            .args(["adc-replay", "separate", "--mechanical"])
+            .arg(&path)
+            .args(["2", "2", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let frames = String::from_utf8(output.stdout).unwrap();
+        // Endpoint windows with all 64 blocks inside the plateau, and the
+        // readable count of the plateau past the end.
+        let mut ends = Vec::new();
+        let mut beyond_readable = 0;
+        for line in frames.lines().filter(|l| l.starts_with("frame ")) {
+            let block = field(line, "block=") as u32;
+            let plateau = (block - 64) / 600;
+            if (block - 64) % 600 > 600 - 64 {
+                continue;
+            }
+            match plateau {
+                0 | 4 => ends.push(line.contains(" position_um=")),
+                5 => beyond_readable += usize::from(line.contains(" position_um=")),
+                _ => (),
+            }
+        }
+        (ends, beyond_readable)
+    };
+    let (ends, beyond_readable) = windows(&table);
+    let without = table.replace(&format!(" end_tolerance={tolerance:.6}"), "");
+    assert_ne!(without, table);
+    let (ends_without, _) = windows(&without);
+    let _ = std::fs::remove_file(&path);
+    assert!(ends.len() >= 2 * 8, "{}", ends.len());
+    assert!(ends.iter().all(|&readable| readable), "{ends:?}");
+    assert_eq!(beyond_readable, 0);
+    // Without the tolerance some endpoint windows fall past the mean.
+    let outside = ends_without.iter().filter(|&&readable| !readable).count();
+    eprintln!(
+        "end_tolerance={tolerance}: {} endpoint windows readable, {outside} of {} outside without it",
+        ends.len(),
+        ends_without.len()
+    );
+    assert!(outside > 0 && outside < ends_without.len(), "{ends_without:?}");
+}
+
+#[test]
 fn draft_plateaus_reproduce_the_report_once_coordinates_are_filled_in() {
     let (bytes, plan) = two_way_recording();
     let output = find_plateaus("0.0001", &bytes);
