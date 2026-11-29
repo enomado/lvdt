@@ -53,6 +53,9 @@ const USAGE: &str = "Использование: lvdt adc-replay <separate|midpo
                      Для midpoint-synthetic: --synthetic-calibration <вольт-на-отсчёт-A> <вольт-на-отсчёт-B> <фаза-в-радианах>.\n\
                      Ступени PGA: 2, 4, 8, 16, 32, 64. Дефис читает stdin. Формат и пример в docs/ADC_REPLAY.md.";
 
+// The remaining seven bits retain the numeric gain A in --block-gains.
+const MIXED_GAIN_FLAG: u8 = 0x80;
+
 const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
     excitation: ExcitationEvidence::Unverified,
     sensor:     SensorIntegrity::Unverified,
@@ -73,9 +76,9 @@ enum RecordingGains {
 }
 
 impl RecordingGains {
-    fn read_pair(&self, input: &mut impl BufRead, number: BlockNumber) -> io::Result<RecordedGain> {
+    fn read_block(&self, input: &mut impl BufRead, number: BlockNumber) -> io::Result<(RecordedGain, bool)> {
         match self {
-            Self::Fixed(pair) => Ok(*pair),
+            Self::Fixed(pair) => Ok((*pair, false)),
             Self::PerBlock => {
                 let mut factors = [0; 2];
                 read_record_part(input, &mut factors, || {
@@ -92,10 +95,11 @@ impl RecordingGains {
                         )
                     })
                 };
-                Ok(RecordedGain {
-                    a: gain(factors[0], 'A')?,
+                let pair = RecordedGain {
+                    a: gain(factors[0] & !MIXED_GAIN_FLAG, 'A')?,
                     b: gain(factors[1], 'B')?,
-                })
+                };
+                Ok((pair, factors[0] & MIXED_GAIN_FLAG != 0))
             }
         }
     }
@@ -264,7 +268,7 @@ fn replay(
                 ),
             ));
         }
-        let mut pga = gains.read_pair(&mut input, number)?;
+        let (mut pga, mixed) = gains.read_block(&mut input, number)?;
         if let Some(last) = previous {
             if number.0 - last.0 > 1 {
                 firmware.push_dma(DmaEvent::Lost(DmaLoss::Overrun), &mut pga, mode, EVIDENCE);
@@ -281,6 +285,16 @@ fn replay(
         read_record_part(&mut input, &mut payload, || {
             format!("TruncatedBlock block={} expected_bytes={expected}", number.0)
         })?;
+        previous = Some(number);
+        if mixed {
+            firmware.discard_mixed_dma_block(&pga, mode).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("MixedGainOutsideQuarantine block={}", number.0),
+                )
+            })?;
+            continue;
+        }
         for (sample, word) in block.iter_mut().zip(payload.chunks_exact(size_of::<u32>())) {
             *sample = u32::from_le_bytes(word.try_into().unwrap());
         }
@@ -288,7 +302,6 @@ fn replay(
             write_frame(&mut output, number, frame)?;
             has_frame = true;
         }
-        previous = Some(number);
     }
     if previous.is_none() {
         writeln!(output, "unavailable reason=EmptyRecording")?;

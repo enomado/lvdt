@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Проверяет пословную работу TIM6, DAC и ADC и смену PGA на штатном ELF."""
+import argparse
 from math import pi, sin
 import os
 from pathlib import Path
 import struct
 import subprocess
 
-from run_dma_loss import GDB_FRAMES, GDB_LAYOUT, build_lvdt, decode_frame_dumps
+from run_dma_loss import GDB_FRAMES, GDB_LAYOUT, build_lvdt, capture_adc, check_replay, decode_frame_dumps
 
 
 def run_renode(renode, here, elf, scenario, arguments, prefix, dependencies=()):
@@ -61,6 +62,10 @@ def project_period(data):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--capture", type=Path,
+                        help="сохранить пословный захват PGA в формате --block-gains")
+    args = parser.parse_args()
     here = Path(__file__).resolve().parent
     root = here.parents[1]
     renode = os.environ.get("RENODE", str(Path.home() / "opt/renode_1.17.0-portable/renode"))
@@ -93,6 +98,14 @@ def main():
     print(passed)
     print(" -> ".join(checked))
     print(costs[0])
+
+    capture = capture_adc([line.removeprefix(prefix + " ADC BLOCK ") for line in lines
+                           if line.startswith(prefix + " ADC BLOCK ")], (), frames[-1][0])
+    host = build_lvdt(root, "host-tuple")
+    check_replay(host, capture, (), checked)
+    if args.capture is not None:
+        args.capture.write_bytes(capture)
+    print("LVDT TIM6 PGA REPLAY PASS (" + " -> ".join(str(frame[0]) for frame in frames) + ")")
 
 
 if __name__ == "__main__":

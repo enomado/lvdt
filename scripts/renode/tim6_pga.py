@@ -4,6 +4,7 @@
 PGA_INPUT_PEAKS = 0x500003ec
 OLD_PEAKS, TRANSITION_PEAKS, HOT_PEAKS = (100, 180), (540, 900), (450, 250)
 OLD_GAINS, MIXED_GAINS, RAISED_GAINS = (2, 2), (4, 2), (4, 4)
+MIXED_GAIN_FLAG = 0x80  # Старший бит байта PGA A в --block-gains.
 
 
 def run_tim6_pga(layout):
@@ -36,6 +37,7 @@ def run_tim6_pga(layout):
     measured_blocks = (1, 2, 3, mixed_block, hot_start - 1, hot_start)
     irq_ticks, irq_costs = [], []
     expected_ring = [0] * RING_WORDS
+    block_gains = set()
 
     def set_peaks(peaks):
         write(PGA_INPUT_PEAKS, peaks[0] | (peaks[1] << 16))
@@ -58,6 +60,7 @@ def run_tim6_pga(layout):
         require(read(DMA1_CNDTR2) == remaining and read(DMA1_ISR) & ADC_FLAGS == flag,
                 "TIM6 #{}: неверный CNDTR2 или граница HT/TC".format(event))
         expected_ring[slot] = word
+        block_gains.add(gains)
 
     def step(event, peaks, gains):
         write(TIM6_STEP, 1)
@@ -149,6 +152,16 @@ def run_tim6_pga(layout):
         if block == first:
             set_peaks(TRANSITION_PEAKS)
         flag = HT if block % 2 else TC
+        half = ring if flag == HT else ring + 4 * BLOCK_LEN
+        period = hex_dump(half, 4 * BLOCK_LEN)
+        mixed = len(block_gains) > 1
+        require(mixed == (block == mixed_block)
+                and gains == pga_gains(tuple(read(csr) for csr in OPAMP_CSR)),
+                "блок #{}: неожиданные ступени PGA {}".format(block, sorted(block_gains)))
+        print("LVDT TIM6 PGA ADC BLOCK {} {} {} {}".format(
+            block, gains[0] | (MIXED_GAIN_FLAG if mixed else 0), gains[1], period))
+        # Пока IRQ №66 меняет CSR, complete уже запишет первые отсчёты №67.
+        block_gains.clear()
         expected_trace = [("IRQ12", end, flag)]
         expected_writes, expected_csrs = (2, 2), raised_csrs
         if block < first:
@@ -185,10 +198,9 @@ def run_tim6_pga(layout):
         frame_is(latest, block)
         if publishes:
             ratio = float(peaks[1] - peaks[0]) / sum(peaks)
-            half = ring if flag == HT else ring + 4 * BLOCK_LEN
             print("LVDT TIM6 PGA FRAME {} {} {} {} {:.9f} {} {}".format(
                 block, block, gains[0], gains[1], ratio,
-                hex_dump(frame_addr, frame_size), hex_dump(half, 4 * BLOCK_LEN)))
+                hex_dump(frame_addr, frame_size), period))
 
     print("LVDT TIM6 PGA IRQ INSTRUCTIONS " + " ".join(irq_costs))
     print("LVDT TIM6 PGA PASS (TC #{}, A x4/B x2 at TIM6 #{}-{}, last pair completed after OPAMP2 write; "

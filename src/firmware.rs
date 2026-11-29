@@ -129,6 +129,9 @@ pub const SMOOTHING_BLOCKS: u32 = 64;
 /// This is acquisition quarantine, separate from the AGC decision lockout.
 const TRANSITION_BLOCKS: u8 = 2;
 
+#[derive(Debug)]
+pub struct MixedGainOutsideQuarantine;
+
 pub struct Firmware {
     blocks_per_window: u32,
     mode:              ReadoutMode,
@@ -221,10 +224,7 @@ impl Firmware {
                 DmaEvent::Lost(reason)
             }
             DmaEvent::Ready(block) => {
-                // Quarantine still consumes a successfully acquired period.
-                self.dma_sequence = self.dma_sequence.wrapping_add(1);
-                self.select_mode(mode);
-                let Some(gains) = self.prepare_block(pga) else {
+                let Some(gains) = self.prepare_dma_block(pga, mode) else {
                     return DmaEvent::Idle;
                 };
                 let sample = demodulate_block(block, self.dma_sequence);
@@ -234,6 +234,27 @@ impl Firmware {
                 }
             }
         }
+    }
+
+    /// Replay a complete DMA period acquired across PGA settings. The supplied
+    /// pair is the settled setting for the transition, as on the live path.
+    pub fn discard_mixed_dma_block(
+        &mut self,
+        pga: &impl GainControl,
+        mode: ReadoutMode,
+    ) -> Result<(), MixedGainOutsideQuarantine> {
+        if self.prepare_dma_block(pga, mode).is_some() {
+            self.invalidate();
+            return Err(MixedGainOutsideQuarantine);
+        }
+        Ok(())
+    }
+
+    fn prepare_dma_block(&mut self, pga: &impl GainControl, mode: ReadoutMode) -> Option<(PgaGain, PgaGain)> {
+        // Quarantine still consumes a successfully acquired period.
+        self.dma_sequence = self.dma_sequence.wrapping_add(1);
+        self.select_mode(mode);
+        self.prepare_block(pga)
     }
 
     /// Input is a complete coherent DMA period. Only this controller changes

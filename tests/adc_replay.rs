@@ -54,7 +54,9 @@ fn per_block_gains_reject_invalid_and_partial_records() {
         (&[4][..], "TruncatedBlockGains block=1 expected_bytes=2"),
         (&[3, 8][..], "InvalidBlockGain block=1 channel=A gain=3"),
         (&[4, 0][..], "InvalidBlockGain block=1 channel=B gain=0"),
+        (&[0x83, 8][..], "InvalidBlockGain block=1 channel=A gain=3"),
         (&[4, 8, 0][..], "TruncatedBlock block=1 expected_bytes=512"),
+        (&[0x84, 8, 0][..], "TruncatedBlock block=1 expected_bytes=512"),
     ] {
         let mut bytes = 1u32.to_le_bytes().to_vec();
         bytes.extend(tail);
@@ -78,6 +80,54 @@ fn assert_ratio(line: &str, expected_prefix: &str, expected_ratio: f32) {
         assert!((ratio - expected_ratio).abs() < 0.0002, "{line}");
     }
     assert!(line.ends_with("sensor=Unverified"), "{line}");
+}
+
+#[test]
+fn mixed_gain_block_consumes_quarantine_and_is_rejected_outside_it() {
+    const RECORD_SIZE: usize = 4 + 2 + LUT_LEN * 4;
+    let mut bytes = Vec::new();
+    for number in 1u32..=132 {
+        let (pair, a, b) = match number {
+            1..=66 => ([2, 2], 400.0, 800.0),
+            67..=68 => ([4, 4], 2000.0, 0.0),
+            _ => ([4, 4], 800.0, 400.0),
+        };
+        bytes.extend(number.to_le_bytes());
+        bytes.extend(pair);
+        for k in 0..LUT_LEN {
+            bytes.extend(adc_word(k, a, b).to_le_bytes());
+        }
+    }
+    let replay = |bytes: &[u8]| replay_with_gains("separate", &["--block-gains"], bytes);
+    let legacy = replay(&bytes);
+    assert!(legacy.status.success(), "{legacy:?}");
+
+    bytes[66 * RECORD_SIZE + 4] |= 0x80;
+    let mixed = replay(&bytes);
+    assert!(mixed.status.success(), "{mixed:?}");
+    assert_eq!(mixed.stdout, legacy.stdout);
+    let stdout = String::from_utf8(mixed.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert_ratio(
+        lines[0],
+        "frame block=66 sequence=66 mode=Separate gain_a=2 gain_b=2 ratio=",
+        1.0 / 3.0,
+    );
+    assert_ratio(
+        lines[1],
+        "frame block=132 sequence=132 mode=Separate gain_a=4 gain_b=4 ratio=",
+        -1.0 / 3.0,
+    );
+
+    bytes[68 * RECORD_SIZE + 4] |= 0x80;
+    let outside = replay(&bytes[..69 * RECORD_SIZE]);
+    assert!(!outside.status.success(), "{outside:?}");
+    assert_eq!(
+        outside.stderr,
+        b"adc-replay: MixedGainOutsideQuarantine block=69\n"
+    );
+    assert_eq!(outside.stdout, format!("{}\n", lines[0]).as_bytes());
 }
 
 #[test]
