@@ -289,3 +289,172 @@ fn empty_recording_truncated_number_and_duplicate_number_are_distinct() {
             .contains("InvalidBlockNumber block=1")
     );
 }
+
+/// Separate ratio (B − A)/(B + A) = 0.004 per µm of a linear transducer at
+/// equal gains, with 1500 counts of common-mode amplitude.
+const RATIO_PER_UM: f64 = 0.004;
+
+fn record_position(
+    bytes: &mut Vec<u8>,
+    blocks: std::ops::RangeInclusive<u32>,
+    position_um: impl Fn(u32) -> f64,
+) {
+    for number in blocks {
+        let ratio = RATIO_PER_UM * position_um(number);
+        record(bytes, number..=number, 1500. * (1. - ratio), 1500. * (1. + ratio));
+    }
+}
+
+fn field(line: &str, key: &str) -> f64 {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(key))
+        .unwrap_or_else(|| panic!("{key} missing: {line}"))
+        .parse()
+        .unwrap()
+}
+
+/// Runs `mechanical-points separate` on a recording at fixed gains 2/2.
+/// `tag` keeps the files of concurrently running tests apart.
+fn mechanical_points(tag: &str, plan: &str, max_spread: &str, bytes: &[u8]) -> (Output, Option<String>) {
+    let dir = std::env::temp_dir();
+    let [plan_path, table_path] = ["plateaus", "table"]
+        .map(|name| dir.join(format!("lvdt-points-{tag}-{name}-{}.txt", std::process::id())));
+    std::fs::write(&plan_path, plan).unwrap();
+    let _ = std::fs::remove_file(&table_path);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["mechanical-points", "separate", "--plateaus"])
+        .arg(&plan_path)
+        .args(["--max-spread", max_spread, "2", "2", "-"])
+        .arg(&table_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    let table = std::fs::read_to_string(&table_path).ok();
+    let _ = std::fs::remove_file(&plan_path);
+    let _ = std::fs::remove_file(&table_path);
+    (output, table)
+}
+
+#[test]
+fn mechanical_points_average_settled_plateaus_and_report_two_way_offset() {
+    // A continuous recording of 200-block plateaus: up from −40 to +40 µm,
+    // then down from +30 to −30 µm, where backlash leaves the core 1.5 µm
+    // above the indicated coordinate. The first 2 blocks are quarantine,
+    // so windows end at 66, 130, …: only the first plateau starts with an
+    // aligned window, every later one has a window that straddles its edge.
+    const BACKLASH_UM: f64 = 1.5;
+    let up = [-40, -30, -20, -10, 0, 10, 20, 30, 40];
+    let down = [30, 20, 10, 0, -10, -20, -30];
+    let fit = |x: i32| x % 20 == 0;
+    let mut bytes = Vec::new();
+    let mut plan = String::from("lvdt-plateaus-v1\n");
+    let plateaus = up
+        .iter()
+        .map(|&x| (x, "up", f64::from(x)))
+        .chain(down.iter().map(|&x| (x, "down", f64::from(x) + BACKLASH_UM)));
+    for (index, (x, approach, actual)) in plateaus.enumerate() {
+        let first = 1 + 200 * index as u32;
+        let last = first + 199;
+        record_position(&mut bytes, first..=last, |_| actual);
+        let role = if approach == "up" && fit(x) {
+            "fit"
+        } else {
+            "check"
+        };
+        plan.push_str(&format!("{x} {approach} {first} {last} {role}\n"));
+    }
+    let (output, table) = mechanical_points("offset", &plan, "0.0001", &bytes);
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8(output.stdout).unwrap();
+    let table = table.unwrap();
+
+    // The table holds the fit plateaus in recording order, one line each,
+    // matching the frames of `adc-replay` on the same plateau.
+    let replay = replay("separate", ["2", "2"], &bytes);
+    let frames = String::from_utf8(replay.stdout).unwrap();
+    let frame_ratio = |block: u32| {
+        let line = frames
+            .lines()
+            .find(|l| l.starts_with(&format!("frame block={block} ")))
+            .unwrap();
+        field(line, "ratio=")
+    };
+    let points: Vec<_> = table.lines().skip(1).filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(table.lines().next(), Some("lvdt-mechanical-v1 separate-ratio"));
+    assert_eq!(points.len(), 5, "{table}");
+    for (line, (index, x)) in points.iter().zip(up.iter().enumerate().filter(|(_, &x)| fit(x))) {
+        // The last whole window of each plateau ends at its last full 64.
+        let last = 200 * (index as u32 + 1);
+        let block = last - (last - 2) % 64;
+        assert_eq!(*line, format!("{x} {:.6}", frame_ratio(block)), "{table}");
+    }
+
+    let lines: Vec<_> = report.lines().collect();
+    let plateau_lines: Vec<_> = lines.iter().filter(|l| l.starts_with("plateau ")).collect();
+    assert_eq!(plateau_lines.len(), up.len() + down.len(), "{report}");
+    for line in &plateau_lines {
+        // Identical periods within a plateau: every window reads alike.
+        assert_eq!(field(line, "spread="), 0., "{line}");
+        assert!(field(line, "frames=") >= 2., "{line}");
+        let x = field(line, "position_um=");
+        let actual = if line.contains(" approach=up ") {
+            x
+        } else {
+            x + BACKLASH_UM
+        };
+        let reading = field(line, "reading_um=");
+        assert!((reading - actual).abs() < 0.05, "{line}");
+    }
+    assert!(plateau_lines[0].contains(" frames=3 "), "{report}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("calibration axis=separate-ratio degree=1 points=5 "))
+    );
+    let approach: Vec<_> = lines.iter().filter(|l| l.starts_with("approach ")).collect();
+    assert_eq!(approach.len(), down.len(), "{report}");
+    for line in &approach {
+        let difference = field(line, "up_minus_down_um=");
+        assert!((difference + BACKLASH_UM).abs() < 0.05, "{line}");
+    }
+    let summary = lines.iter().find(|l| l.starts_with("approach_summary ")).unwrap();
+    assert!(summary.contains(" coordinates=7 "), "{summary}");
+    assert!((field(summary, "max_abs_up_minus_down_um=") - BACKLASH_UM).abs() < 0.05);
+    eprintln!("{report}");
+}
+
+#[test]
+fn mechanical_points_reject_creeping_and_interrupted_plateaus_without_a_table() {
+    let mut bytes = Vec::new();
+    let plan = "lvdt-plateaus-v1\n-10 up 1 200 fit\n0 up 201 400 fit\n10 up 401 600 fit\n";
+    record_position(&mut bytes, 1..=200, |_| -10.);
+    // The core creeps by 1 µm across the second plateau.
+    record_position(&mut bytes, 201..=400, |block| f64::from(block - 201) / 200.);
+    record_position(&mut bytes, 401..=450, |_| 10.);
+    record_position(&mut bytes, 452..=600, |_| 10.);
+    let (output, table) = mechanical_points("creep", plan, "0.0001", &bytes);
+    assert!(!output.status.success());
+    assert!(table.is_none());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("строка 3: площадка 0 мкм up: разброс "), "{error}");
+    assert!(
+        error.contains("строка 4: площадка 10 мкм up: разрыв записи внутри площадки, нет блоков 451–451"),
+        "{error}"
+    );
+    assert!(!error.contains("строка 2"), "{error}");
+
+    // A dead input gives windows, but none with a readout.
+    let mut bytes = Vec::new();
+    record(&mut bytes, 1..=200, 0., 0.);
+    let (output, table) = mechanical_points("dead", "lvdt-plateaus-v1\n0 up 1 200 fit\n", "0.0001", &bytes);
+    assert!(!output.status.success() && table.is_none());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        error.contains("нет валидного кадра в блоках 1–200 (кадров с отказом 3)"),
+        "{error}"
+    );
+}

@@ -651,8 +651,12 @@ fn replay_command(setup: &ReadoutSetup) -> Command {
 }
 
 fn replay_stdin(command: &mut Command, recording: &[u8]) -> String {
+    replay_stdin_args(command.args(["--block-gains", "-"]), recording)
+}
+
+/// Runs a command that already names stdin as its recording.
+fn replay_stdin_args(command: &mut Command, recording: &[u8]) -> String {
     let mut child = command
-        .args(["--block-gains", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -878,14 +882,19 @@ fn travel() -> &'static [TravelPoint] {
 /// `profile` gets a limit above it. Separate keeps its fixed 2 % distortion
 /// limit.
 fn travel_replay(setup: &ReadoutSetup, profile: &MeasurementFile) -> Command {
-    if setup.mode == ReadoutMode::Separate {
-        return replay_command(setup);
-    }
-    fs::write(&profile.0, nominal_midpoint_profile(setup, 0.2)).unwrap();
+    travel_command("adc-replay", setup, profile)
+}
+
+/// `subcommand` with the readout options of `travel_replay`.
+fn travel_command(subcommand: &str, setup: &ReadoutSetup, profile: &MeasurementFile) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
-    command
-        .args(["adc-replay", "midpoint", "--profile"])
-        .arg(&profile.0);
+    command.arg(subcommand);
+    if setup.mode == ReadoutMode::Separate {
+        command.arg("separate");
+    } else {
+        fs::write(&profile.0, nominal_midpoint_profile(setup, 0.2)).unwrap();
+        command.args(["midpoint", "--profile"]).arg(&profile.0);
+    }
     command
 }
 
@@ -1021,6 +1030,9 @@ fn one_calibration_reads_both_travel_directions_of_pinned_core_alike() {
     let path = MeasurementFile(std::env::temp_dir().join(format!("lvdt-passes-{}.txt", std::process::id())));
     let profile =
         MeasurementFile(std::env::temp_dir().join(format!("lvdt-passes-profile-{}.txt", std::process::id())));
+    let [plan_path, table_path] = ["plateaus", "table"].map(|name| {
+        MeasurementFile(std::env::temp_dir().join(format!("lvdt-passes-{name}-{}.txt", std::process::id())))
+    });
     let history = travel_points("travel-passes");
     for mode in [ReadoutMode::Separate, ReadoutMode::Midpoint] {
         let name = if mode == ReadoutMode::Separate {
@@ -1109,6 +1121,69 @@ fn one_calibration_reads_both_travel_directions_of_pinned_core_alike() {
         // (0.34 µm at −62 µm for Separate).
         assert!(worst[2] <= 1e-3, "{name}: {worst:?}");
         assert!(worst[0] == worst[1] && worst[0] < 0.4, "{name}: {worst:?}");
+
+        // The same table from the recording and a plateau file instead of by
+        // hand: the blocks of each plateau as laid out by `plateau_recording`.
+        let mut plan = String::from("lvdt-plateaus-v1 degree=5\n");
+        for (index, point) in points.iter().enumerate() {
+            let first = 1 + index as u32 * (SMOOTHING_BLOCKS + 3);
+            let approach = if point.pass == TravelPass::Up {
+                "up"
+            } else {
+                "down"
+            };
+            let role = if point.pass == TravelPass::Up && point.fit {
+                "fit"
+            } else {
+                "check"
+            };
+            plan.push_str(&format!(
+                "{} {approach} {first} {} {role}\n",
+                point.position_um,
+                first + SMOOTHING_BLOCKS + 1
+            ));
+        }
+        fs::write(&plan_path.0, plan).unwrap();
+        let _ = fs::remove_file(&table_path.0);
+        let mut command = travel_command("mechanical-points", &points[0].setup, &profile);
+        command
+            .arg("--plateaus")
+            .arg(&plan_path.0)
+            .args(["--max-spread", "0", "--block-gains", "-"])
+            .arg(&table_path.0);
+        let report = replay_stdin_args(&mut command, &recording);
+        let generated = fs::read_to_string(&table_path.0).unwrap();
+        let generated: String = generated
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(generated, table, "{name}");
+        assert!(report.contains(&summary), "{name}: {report}");
+        let plateaus: Vec<_> = report.lines().filter(|l| l.starts_with("plateau ")).collect();
+        assert_eq!(plateaus.len(), points.len(), "{report}");
+        for ((line, point), position) in plateaus.iter().zip(&points).zip(&positions) {
+            assert_eq!(field(line, "position_um="), point.position_um, "{line}");
+            assert!(line.contains(" frames=1 "), "{line}");
+            // The calibration from the generated table reads like `--mechanical`.
+            assert_eq!(field(line, "reading_um="), *position, "{line}");
+        }
+        let differences: Vec<_> = report.lines().filter(|l| l.starts_with("approach ")).collect();
+        assert_eq!(differences.len(), up.len(), "{report}");
+        for line in differences {
+            let x = field(line, "position_um=");
+            let (_, at_up) = reading(TravelPass::Up, x);
+            let (_, at_down) = reading(TravelPass::Down, x);
+            assert!(
+                (field(line, "up_minus_down_um=") - (at_up - at_down)).abs() <= 1.5e-6,
+                "{line}"
+            );
+        }
+        let two_way = report
+            .lines()
+            .find(|l| l.starts_with("approach_summary "))
+            .unwrap();
+        assert!(field(two_way, "max_abs_up_minus_down_um=") <= 1e-3, "{two_way}");
     }
 }
 

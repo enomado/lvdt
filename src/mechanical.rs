@@ -28,14 +28,15 @@ const MAX_DEGREE: usize = 5;
 /// their fit residual.
 const EXTRAPOLATION_LIMIT: f64 = 3.;
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct Micrometers(pub f64);
+
+/// Readout of the calibration axis: a ratio or volts, see `Axis`.
 #[derive(Clone, Copy)]
-struct Micrometers(f64);
+pub struct ElectricalValue(pub f64);
 
 #[derive(Clone, Copy)]
-struct ElectricalValue(f64);
-
-#[derive(Clone, Copy)]
-struct ElectricalPerMicrometer(f64);
+pub struct ElectricalPerMicrometer(pub f64);
 
 /// Polynomial degree of e(x), 1..=MAX_DEGREE.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,7 +60,7 @@ pub enum Axis {
 }
 
 impl Axis {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::SeparateRatio => "separate-ratio",
             Self::MidpointRatio => "midpoint-ratio",
@@ -80,7 +81,7 @@ impl Axis {
         }
     }
 
-    fn response(reading: ElectricalReading) -> (Self, ElectricalValue) {
+    pub fn response(reading: ElectricalReading) -> (Self, ElectricalValue) {
         let (axis, value) = match reading {
             ElectricalReading::Separate(value) => (Self::SeparateRatio, value.difference_over_sum.0),
             ElectricalReading::Midpoint(value) => {
@@ -273,7 +274,7 @@ impl Calibration {
         result.map_err(|error| format!("{}: {error}", path.display()).into())
     }
 
-    fn parse(input: &str) -> Result<Self, String> {
+    pub fn parse(input: &str) -> Result<Self, String> {
         let mut lines = input.lines().enumerate().filter_map(|(index, line)| {
             let line = line.split('#').next().unwrap().trim();
             (!line.is_empty()).then_some((index + 1, line))
@@ -437,6 +438,36 @@ impl Calibration {
         write!(out, " position_um={:+.6}", self.position(response).0)
     }
 
+    /// Position of an electrical readout of this axis, or None outside the
+    /// calibrated range, with the same acceptance as `write_position`.
+    pub fn reading(&self, response: ElectricalValue) -> Option<Micrometers> {
+        self.contains(response).then(|| self.position(response))
+    }
+
+    /// de/dx of the fitted curve.
+    pub fn slope(&self, x: Micrometers) -> ElectricalPerMicrometer {
+        self.curve.slope(x)
+    }
+
+    /// One-line summary printed by `mechanical-calibration`.
+    pub fn write_summary(&self, mut out: impl Write) -> std::io::Result<()> {
+        let zero = Micrometers(0.);
+        write!(
+            out,
+            "calibration axis={} degree={} points={} electrical_zero={:+.9e} slope_per_um={:+.9e} max_fit_error_um={:.9e}",
+            self.axis.name(),
+            self.degree.0,
+            self.count,
+            self.curve.value(self.curve.normalize(zero)).0,
+            self.curve.slope(zero).0,
+            self.max_error.0
+        )?;
+        if self.degree != Degree(1) {
+            write!(out, " linear_max_fit_error_um={:.9e}", self.linear_error.0)?;
+        }
+        writeln!(out)
+    }
+
     fn contains(&self, response: ElectricalValue) -> bool {
         if !(self.image[0].0 <= response.0 && response.0 <= self.image[1].0) {
             return false;
@@ -466,22 +497,7 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
     let [path] = args else {
         return Err(USAGE.into());
     };
-    let fit = Calibration::load(Path::new(path))?;
-    let zero = Micrometers(0.);
-    write!(
-        out,
-        "calibration axis={} degree={} points={} electrical_zero={:+.9e} slope_per_um={:+.9e} max_fit_error_um={:.9e}",
-        fit.axis.name(),
-        fit.degree.0,
-        fit.count,
-        fit.curve.value(fit.curve.normalize(zero)).0,
-        fit.curve.slope(zero).0,
-        fit.max_error.0
-    )?;
-    if fit.degree != Degree(1) {
-        write!(out, " linear_max_fit_error_um={:.9e}", fit.linear_error.0)?;
-    }
-    writeln!(out)?;
+    Calibration::load(Path::new(path))?.write_summary(out)?;
     Ok(())
 }
 

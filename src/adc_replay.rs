@@ -65,8 +65,22 @@ const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
     sensor:     SensorIntegrity::Unverified,
 };
 
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-struct BlockNumber(u32);
+/// Number of a DMA block in a recording; numbers increase strictly from 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BlockNumber(pub u32);
+
+/// What a recording yields, in block order.
+pub enum ReplayEvent {
+    /// A window of `SMOOTHING_BLOCKS` consecutive accepted blocks ending at
+    /// this block. A gap or a PGA change restarts the window, so it covers
+    /// exactly the blocks `block − SMOOTHING_BLOCKS + 1 ..= block`.
+    Frame(BlockNumber, ReadoutFrame),
+    /// Blocks `first_missing ..= last_missing` are absent; the window restarts.
+    Gap {
+        first_missing: BlockNumber,
+        last_missing:  BlockNumber,
+    },
+}
 
 #[derive(Clone, Copy)]
 pub struct RecordedGain {
@@ -187,6 +201,54 @@ impl ReplayMode {
             rest,
         ))
     }
+
+    /// Electrical readout that a mechanical table for this mode holds, or
+    /// None for midpoint without an electrical profile.
+    pub fn axis(&self) -> Option<Axis> {
+        Axis::for_readout(
+            self.mode,
+            self.profile.as_ref().map(MidpointProfile::normalization),
+        )
+    }
+
+    pub fn has_mechanical(&self) -> bool {
+        self.mechanical.is_some()
+    }
+
+    /// Readout mode and electrical profile for `replay_events`.
+    pub fn into_readout(self) -> (ReadoutMode, Option<MidpointProfile>) {
+        (self.mode, self.profile)
+    }
+}
+
+/// Recording source after the mode options: `<gain-a gain-b|--block-gains> <файл|->`.
+pub fn parse_recording<'a>(
+    args: &'a [OsString],
+    usage: &str,
+) -> Result<(RecordingGains, &'a OsString), Box<dyn Error>> {
+    match args {
+        [option, path] if option == "--block-gains" => Ok((RecordingGains::PerBlock, path)),
+        [gain_a, gain_b, path] => {
+            Ok((
+                RecordingGains::Fixed(RecordedGain {
+                    a: parse_gain(gain_a, usage)?,
+                    b: parse_gain(gain_b, usage)?,
+                }),
+                path,
+            ))
+        }
+        _ => Err(usage.into()),
+    }
+}
+
+/// Opens a recording file, or stdin for `-`.
+pub fn open_recording(path: &OsStr) -> Result<Box<dyn BufRead>, Box<dyn Error>> {
+    if path == "-" {
+        return Ok(Box::new(io::stdin().lock()));
+    }
+    let path = Path::new(path);
+    let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(Box::new(BufReader::new(file)))
 }
 
 pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>> {
@@ -195,36 +257,18 @@ pub fn run(args: &[OsString], out: &mut impl Write) -> Result<(), Box<dyn Error>
         return Ok(());
     }
     let (mode, recording) = ReplayMode::parse(args, USAGE)?;
-    let (gains, path) = match recording {
-        [option, path] if option == "--block-gains" => (RecordingGains::PerBlock, path),
-        [gain_a, gain_b, path] => {
-            (
-                RecordingGains::Fixed(RecordedGain {
-                    a: parse_gain(gain_a)?,
-                    b: parse_gain(gain_b)?,
-                }),
-                path,
-            )
-        }
-        _ => return Err(USAGE.into()),
-    };
-    if path == "-" {
-        replay(io::stdin().lock(), &mut *out, mode, gains)?;
-    } else {
-        let path = Path::new(path);
-        let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        replay(BufReader::new(file), &mut *out, mode, gains)?;
-    }
+    let (gains, path) = parse_recording(recording, USAGE)?;
+    replay(open_recording(path)?, &mut *out, mode, gains)?;
     out.flush()?;
     Ok(())
 }
 
-fn parse_gain(argument: &OsStr) -> Result<PgaGain, Box<dyn Error>> {
+fn parse_gain(argument: &OsStr, usage: &str) -> Result<PgaGain, Box<dyn Error>> {
     argument
         .to_str()
         .and_then(|value| value.parse().ok())
         .and_then(gain_from_factor)
-        .ok_or_else(|| format!("недопустимая ступень PGA {argument:?}\n{USAGE}").into())
+        .ok_or_else(|| format!("недопустимая ступень PGA {argument:?}\n{usage}").into())
 }
 
 fn gain_from_factor(factor: u8) -> Option<PgaGain> {
@@ -274,7 +318,7 @@ fn synthetic_profile(args: &[OsString]) -> Result<(MidpointProfile, &[OsString])
 }
 
 pub fn replay(
-    mut input: impl BufRead,
+    input: impl BufRead,
     mut output: impl Write,
     mode: ReplayMode,
     gains: RecordingGains,
@@ -284,9 +328,47 @@ pub fn replay(
         profile,
         mechanical,
     } = mode;
+    let mut has_frame = false;
+    let any_block = replay_events(input, mode, profile, gains, |event| {
+        match event {
+            ReplayEvent::Frame(number, frame) => {
+                write_frame(&mut output, number, frame, mechanical.as_ref())?;
+                has_frame = true;
+            }
+            ReplayEvent::Gap {
+                first_missing,
+                last_missing,
+            } => {
+                has_frame = false;
+                writeln!(
+                    output,
+                    "unavailable reason=Gap first_missing={} missing={}",
+                    first_missing.0,
+                    last_missing.0 - first_missing.0 + 1
+                )?;
+            }
+        }
+        Ok(())
+    })?;
+    if !any_block {
+        writeln!(output, "unavailable reason=EmptyRecording")?;
+    } else if !has_frame {
+        writeln!(output, "unavailable reason=IncompleteWindow")?;
+    }
+    Ok(())
+}
+
+/// Runs the recording through the firmware readout and reports frames and
+/// gaps in block order. Returns whether the recording held any block.
+pub fn replay_events(
+    mut input: impl BufRead,
+    mode: ReadoutMode,
+    profile: Option<MidpointProfile>,
+    gains: RecordingGains,
+    mut on_event: impl FnMut(ReplayEvent) -> io::Result<()>,
+) -> io::Result<bool> {
     let mut firmware = Firmware::new(SMOOTHING_BLOCKS, profile);
     let mut previous: Option<BlockNumber> = None;
-    let mut has_frame = false;
     let mut payload = [0; size_of::<AdcSampleBuffer>()];
     let mut block: AdcSampleBuffer = [0; lvdt::lut::LUT_LEN];
     while !input.fill_buf()?.is_empty() {
@@ -306,13 +388,10 @@ pub fn replay(
         if let Some(last) = previous {
             if number.0 - last.0 > 1 {
                 firmware.push_dma(DmaEvent::Lost(DmaLoss::Overrun), &mut pga, mode, EVIDENCE);
-                has_frame = false;
-                writeln!(
-                    output,
-                    "unavailable reason=Gap first_missing={} missing={}",
-                    last.0 + 1,
-                    number.0 - last.0 - 1
-                )?;
+                on_event(ReplayEvent::Gap {
+                    first_missing: BlockNumber(last.0 + 1),
+                    last_missing:  BlockNumber(number.0 - 1),
+                })?;
             }
         }
         let expected = payload.len();
@@ -333,16 +412,10 @@ pub fn replay(
             *sample = u32::from_le_bytes(word.try_into().unwrap());
         }
         if let DmaEvent::Ready(frame) = firmware.push_dma(DmaEvent::Ready(&block), &mut pga, mode, EVIDENCE) {
-            write_frame(&mut output, number, frame, mechanical.as_ref())?;
-            has_frame = true;
+            on_event(ReplayEvent::Frame(number, frame))?;
         }
     }
-    if previous.is_none() {
-        writeln!(output, "unavailable reason=EmptyRecording")?;
-    } else if !has_frame {
-        writeln!(output, "unavailable reason=IncompleteWindow")?;
-    }
-    Ok(())
+    Ok(previous.is_some())
 }
 
 fn read_record_part(
