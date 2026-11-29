@@ -11,7 +11,14 @@
 //! firmware's USB CDC `Writer`. `adc-capture midpoint --profile` reads the
 //! stream from a pseudo-terminal with the measurement file and recomputes
 //! every line and AGC decision of the board.
+//!
+//! The same recording then passes `mechanical-points --find-plateaus`,
+//! `mechanical-points` with the filled plateau file and
+//! `mechanical-calibration --rust`. The generated scale, committed as
+//! `tests/data/mechanical_bench_midpoint.rs`, goes into the board model, and
+//! the capture with `--mechanical` recomputes the position of every line.
 
+use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 use std::fs;
 use std::io::Write;
@@ -44,21 +51,27 @@ use lvdt::measurement::{
     MidpointResponse,
     SensorIntegrity,
 };
+use lvdt::mechanical_scale::MechanicalScale;
 use lvdt::pga::PgaGain;
 use lvdt::sampling::{
     AdcSampleBuffer,
     DmaEvent,
 };
-use lvdt::usb_cdc::MIXED_GAIN_FLAG;
 use lvdt::usb_cdc::stream::{
     self,
     ADC_RECORD_BYTES,
     AdcQueue,
     Capture,
     InPacket,
+    LINE_BYTES,
     SampleQueue,
     StreamLink,
     Writer,
+};
+use lvdt::usb_cdc::{
+    BlockNumber,
+    MIXED_GAIN_FLAG,
+    format_sample,
 };
 use serialport::{
     SerialPort,
@@ -84,6 +97,9 @@ mod generated {
         pga,
     };
     include!("data/midpoint_bench_profile.rs");
+
+    use lvdt::mechanical_scale;
+    include!("data/mechanical_bench_midpoint.rs");
 }
 
 const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
@@ -102,6 +118,12 @@ const REFERENCE_RESIDUAL_RMS_V: f64 = 0.04;
 /// Largest |MI|, |MQ| error of a settled board window against the model's
 /// floating projection, as in `bench_profile_replays_signed_coupled_model`.
 const READING_ERROR: f64 = 0.00035;
+/// `--max-spread` of the plateaus: windows of one position differ only by
+/// the ADC quantization at the stages the AGC chose.
+const MAX_SPREAD: &str = "0.0002";
+/// Acceptance limit of the check plateaus. A quintic over the seven table
+/// positions misses the saturated knee by 0.078 µm in docs/MECHANICAL.md.
+const MAX_CHECK_ERROR_UM: &str = "0.1";
 
 /// A PGA stage as the bench measures it: the actual gain and the delay of
 /// the stage, in whole samples of the DMA period, so that the declared phase
@@ -203,7 +225,9 @@ struct Board {
 }
 
 impl Board {
-    fn new(inputs: [Input; 2]) -> Self {
+    /// Board flashed with the bench profile and the mechanical scale
+    /// `mechanical`, which its lines `M` carry.
+    fn new(inputs: [Input; 2], mechanical: Option<MechanicalScale>) -> Self {
         // The queues and the link live as long as the test process, like
         // the board's statics.
         let link: &'static StreamLink = Box::leak(Box::new(StreamLink::new()));
@@ -211,7 +235,7 @@ impl Board {
             link,
             Box::leak(Box::new(AdcQueue::new())),
             Box::leak(Box::new(SampleQueue::new())),
-            None,
+            mechanical,
         );
         link.set_open(true);
         Self {
@@ -303,6 +327,33 @@ impl Board {
     }
 }
 
+/// A published frame: the plateau of the core, the number of the window's
+/// last block and the frame.
+type Frame = (usize, u32, ReadoutFrame);
+
+/// The bench run: the core stands `PLATEAU_BLOCKS` periods on every point
+/// of `travel` in order.
+fn run_board(travel: &[TravelPoint], mechanical: Option<MechanicalScale>) -> (Board, Vec<Frame>) {
+    let mut board = Board::new(front_end(&travel[0].setup), mechanical);
+    let mut frames = Vec::new();
+    for (plateau, point) in travel.iter().enumerate() {
+        for _ in 0..PLATEAU_BLOCKS {
+            if let Some(frame) = board.acquire(point) {
+                frames.push((plateau, board.number, frame));
+            }
+        }
+    }
+    (board, frames)
+}
+
+/// Whether all 64 blocks of the window ending at `block` lie on one plateau
+/// and none of them was acquired across a PGA change or in its quarantine.
+fn settled_window(board: &Board, block: u32) -> bool {
+    let first = block + 1 - SMOOTHING_BLOCKS;
+    let quarantined = board.mixed.iter().any(|mixed| (first..=block).contains(mixed));
+    (first - 1) / PLATEAU_BLOCKS == (block - 1) / PLATEAU_BLOCKS && !quarantined
+}
+
 struct TempDirectory(PathBuf);
 
 impl Drop for TempDirectory {
@@ -339,6 +390,28 @@ fn midpoint_profile(path: &Path) -> Output {
         .arg(path)
         .output()
         .unwrap()
+}
+
+fn field(line: &str, key: &str) -> f64 {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(key))
+        .unwrap_or_else(|| panic!("{key} missing: {line}"))
+        .parse()
+        .unwrap()
+}
+
+/// Field that ends the board's USB CDC line `M` for a frame. The block
+/// number does not enter the field.
+fn line_position(frame: &ReadoutFrame, scale: &MechanicalScale) -> String {
+    let mut line = heapless::String::<LINE_BYTES>::new();
+    format_sample(
+        frame.window.sample,
+        BlockNumber(1),
+        Some(frame.position(scale)),
+        &mut line,
+    )
+    .unwrap();
+    line.trim_end().rsplit(' ').next().unwrap().to_owned()
 }
 
 /// In-phase and quadrature ratio of a published Midpoint frame.
@@ -381,15 +454,7 @@ fn bench_profile_from_coupled_model_runs_board_and_capture() {
 
     // 2. The core stands on every travel position of the model, up the
     // travel through the differential null.
-    let mut board = Board::new(front_end(setup));
-    let mut frames = Vec::new();
-    for (plateau, point) in travel.iter().enumerate() {
-        for _ in 0..PLATEAU_BLOCKS {
-            if let Some(frame) = board.acquire(point) {
-                frames.push((plateau, board.number, frame));
-            }
-        }
-    }
+    let (board, frames) = run_board(&travel, None);
     let plateau_of = |block: u32| travel[((block - 1) / PLATEAU_BLOCKS) as usize].position_um;
     let steps: Vec<_> = board
         .steps
@@ -413,9 +478,7 @@ fn bench_profile_from_coupled_model_runs_board_and_capture() {
     let mut refused = Vec::new();
     let stepped = |block: u32| board.steps.iter().any(|&(step, _)| step == block);
     for (index, (plateau, block, frame)) in frames.iter().enumerate() {
-        let first = block + 1 - SMOOTHING_BLOCKS;
-        let quarantined = board.mixed.iter().any(|mixed| (first..=*block).contains(mixed));
-        if (first - 1) / PLATEAU_BLOCKS != (block - 1) / PLATEAU_BLOCKS || quarantined {
+        if !settled_window(&board, *block) {
             continue;
         }
         let point = &travel[*plateau];
@@ -516,4 +579,154 @@ fn bench_profile_from_coupled_model_runs_board_and_capture() {
         "{refused:?}"
     );
     assert!(!path("partial.adc").exists());
+
+    // 5. Draft plateau file from the recording. Each draft plateau lies
+    // within one plateau of the bench; the operator keeps the longest piece
+    // of each. A PGA step whose windows read alike stays inside a piece:
+    // the replay skips its quarantine, the draft splits only at a gap, a
+    // refused window or a spread above the limit.
+    let profiled = |command: &str| {
+        let mut command_line = Command::new(env!("CARGO_BIN_EXE_lvdt"));
+        command_line
+            .args([command, "midpoint", "--profile"])
+            .arg(path("bench.txt"));
+        command_line
+    };
+    let draft = profiled("mechanical-points")
+        .args(["--find-plateaus", "--max-spread", MAX_SPREAD, "--block-gains"])
+        .arg(path("capture.adc"))
+        .output()
+        .unwrap();
+    assert!(draft.status.success(), "{draft:?}");
+    let draft = String::from_utf8(draft.stdout).unwrap();
+    let mut pieces: BTreeMap<usize, [u32; 2]> = BTreeMap::new();
+    for line in draft.lines().skip(1).filter(|l| !l.starts_with('#')) {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        let piece: [u32; 2] = [fields[2].parse().unwrap(), fields[3].parse().unwrap()];
+        let plateau = ((piece[0] - 1) / PLATEAU_BLOCKS) as usize;
+        assert_eq!(plateau, ((piece[1] - 1) / PLATEAU_BLOCKS) as usize, "{line}");
+        let longest = pieces.entry(plateau).or_insert(piece);
+        if piece[1] - piece[0] > longest[1] - longest[0] {
+            *longest = piece;
+        }
+    }
+    assert_eq!(pieces.len(), travel.len(), "{draft}");
+
+    // 6. The filled plateau file: the model's table positions fit, the
+    // others check the scale.
+    let mut plan = String::from("lvdt-plateaus-v1 degree=5\n");
+    for (&plateau, [first, last]) in &pieces {
+        let point = &travel[plateau];
+        let role = if point.fit { "fit" } else { "check" };
+        plan.push_str(&format!("{} up {first} {last} {role}\n", point.position_um));
+    }
+    fs::write(path("plateaus.txt"), &plan).unwrap();
+    let points = profiled("mechanical-points")
+        .arg("--plateaus")
+        .arg(path("plateaus.txt"))
+        .args([
+            "--max-spread",
+            MAX_SPREAD,
+            "--max-check-error",
+            MAX_CHECK_ERROR_UM,
+            "--block-gains",
+        ])
+        .arg(path("capture.adc"))
+        .arg(path("travel.txt"))
+        .output()
+        .unwrap();
+    assert!(points.status.success(), "{points:?}");
+    let report = String::from_utf8(points.stdout).unwrap();
+    let table = fs::read_to_string(path("travel.txt")).unwrap();
+    eprintln!("{plan}{table}{report}");
+    assert!(
+        table.starts_with("lvdt-mechanical-v1 midpoint-ratio degree=5"),
+        "{table}"
+    );
+    let summary = report
+        .lines()
+        .find(|line| line.starts_with("check_summary "))
+        .unwrap();
+    assert!(summary.starts_with("check_summary plateaus=7 "), "{summary}");
+    let check_error = field(summary, "max_abs_error_um=");
+
+    // 7. The generated firmware scale is the committed one.
+    let rust = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .args(["mechanical-calibration", "--rust"])
+        .arg(path("travel.txt"))
+        .output()
+        .unwrap();
+    assert!(rust.status.success(), "{rust:?}");
+    let rust = String::from_utf8(rust.stdout).unwrap();
+    assert!(
+        rust == include_str!("data/mechanical_bench_midpoint.rs"),
+        "tests/data/mechanical_bench_midpoint.rs отстал от генератора, новый текст:\n{rust}"
+    );
+
+    // 8. The board flashed with the profile and this scale runs the bench
+    // again. Its windows, AGC and stream are those of the first run; the
+    // capture with the same files finds the board's position in every line.
+    let scale = generated::mechanical_calibration().unwrap();
+    let (calibrated, located) = run_board(&travel, Some(scale));
+    assert!(calibrated.recording == board.recording);
+    let captured = capture_from_port(
+        &[
+            "midpoint".as_ref(),
+            "--profile".as_ref(),
+            path("bench.txt").as_os_str(),
+            "--mechanical".as_ref(),
+            path("travel.txt").as_os_str(),
+        ],
+        blocks,
+        &calibrated.wire,
+        &path("calibrated.adc"),
+    );
+    assert!(captured.status.success(), "{captured:?}");
+    assert!(fs::read(path("calibrated.adc")).unwrap() == board.recording);
+    let check = String::from_utf8(captured.stderr).unwrap();
+    eprintln!("{check}");
+    assert!(
+        check.contains(&format!(
+            "board_lines matched={0} mismatched=0 unmatched=0 positions={0} other_axis=0 without_position=0\n\
+             board_agc matched={0} steps={1} mismatched=0 unmatched=0 unresolved=0\n",
+            located.len(),
+            calibrated.steps.len(),
+        )),
+        "{check}"
+    );
+    // The host's positions by frame block are the board's.
+    let host: Vec<(u32, String)> = String::from_utf8(captured.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let position = line
+                .split_whitespace()
+                .find(|f| f.starts_with("position_um=") || f.starts_with("position_unavailable="))?;
+            Some((field(line, "block=") as u32, position.to_owned()))
+        })
+        .collect();
+    let live: Vec<(u32, String)> = located
+        .iter()
+        .filter(|(_, _, frame)| frame.reading.is_ok())
+        .map(|(_, block, frame)| (*block, line_position(frame, &scale)))
+        .collect();
+    assert_eq!(live, host);
+    // Every settled window of a plateau the table covers reads where the
+    // core stood in the model, within the error of the check plateaus.
+    let mut worst = [0f64; 2];
+    for (plateau, block, frame) in &located {
+        let point = &travel[*plateau];
+        if !settled_window(&calibrated, *block) || frame.reading.is_err() {
+            continue;
+        }
+        let x = frame.position(&scale).unwrap().0;
+        let error = (x - point.position_um).abs();
+        worst[usize::from(!point.fit)] = worst[usize::from(!point.fit)].max(error);
+    }
+    eprintln!(
+        "worst reading error fit {:.4} µm, check {:.4} µm, check_summary {check_error} µm",
+        worst[0], worst[1]
+    );
+    assert!(worst[1] <= check_error + 1e-6, "{worst:?} {summary}");
+    assert!(worst[0] <= worst[1], "{worst:?}");
 }
