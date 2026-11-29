@@ -8,6 +8,7 @@ Amplitude steps and loss of drive are integrated from that state.
 """
 
 import cmath
+from concurrent.futures import ProcessPoolExecutor
 import csv
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -37,11 +38,20 @@ class Case:
     reverse: bool = False
     swap: bool = False
     nonlinear: bool = False
+    # Same saturation as `nonlinear`, but without pinning or viscosity: the
+    # periodic state then depends on position only, not on travel history.
+    saturating: bool = False
     steps: int = 512
     open_lead: bool = False
 
     @property
     def fixed_gains(self):
+        if self.saturating:
+            # Synthetic scales for PGA x2/x4 over the whole travel sweep: the
+            # largest input peaks (3.62/3.62 V Separate, 1.19/2.55 V Midpoint)
+            # stay within 1.3 V of the ADC bias. Separate compares the
+            # channel moduli directly, so both its scales are equal.
+            return (.09, .09) if self.topology == "separate" else (.5, .125)
         if self.nonlinear:
             return (.0625, .0625) if self.topology == "separate" else (.125, .0625)
         if self.drive_rms == .001:
@@ -62,7 +72,8 @@ def solve(case):
 def _solve(case):
     circuit = replace(Circuit(), amplifier_input_ohm=case.load_ohm,
                       separate_input_ohm=case.load_ohm)
-    material = Material(saturation_polarization_t=.035 if case.nonlinear else .35,
+    saturating = case.nonlinear or case.saturating
+    material = Material(saturation_polarization_t=.035 if saturating else .35,
                         pinning_a_m=20 if case.nonlinear else 0,
                         viscosity_a_s_per_m_t=.02 if case.nonlinear else 0)
     model = from_circuit(circuit, case.x_um*1e-6, case.polarity, material)
@@ -219,7 +230,57 @@ def emit(writer):
         writer.writerow(("sample", step.secondary_v[0], step.drive_v))
 
 
+# Travel sweep for the mechanical calibration: well inside the +/-100 um gap.
+# Fit coordinates include both ends; check coordinates are distinct, off the
+# fit grid and on both sides of the centre.
+TRAVEL_FIT_UM = (-70, -45, -20, 0, 20, 45, 70)
+TRAVEL_CHECK_UM = (-62, -55, -33, -8, 12, 38, 58)
+# Drive per topology: at +/-70 um the peak |J|/Js reaches about 0.97
+# (Separate) and 0.93 (Midpoint), while the harmonic energy of each input
+# stays at 1.2 % and 0.84 %, below the 2 % Separate distortion limit. At
+# 2 V RMS Separate saturates fully and the firmware rightly rejects the ends.
+TRAVEL_DRIVE_RMS = {"separate": 1.1, "midpoint": 1.8}
+
+
+def travel_case(topology, x_um):
+    return Case(f"{topology}_travel_{x_um}", topology, x_um,
+                drive_rms=TRAVEL_DRIVE_RMS[topology], saturating=True, steps=256)
+
+
+def travel_point(case):
+    """ADC inputs and the largest |J|/Js reached by any path in the period."""
+    model, period = solve(case)
+    saturation = max(abs(p.material.polarization_t(x)) / p.material.saturation_polarization_t
+                     for s in period.samples
+                     for p, x in zip(model.paths, s.state.reduced_fields))
+    return sampled(case), saturation
+
+
+def emit_travel(writer):
+    cases = [travel_case(t, x) for t in ("separate", "midpoint")
+             for x in (*TRAVEL_FIT_UM, *TRAVEL_CHECK_UM)]
+    # Positions are independent periodic solutions; the pool only shortens the run.
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        points = list(pool.map(travel_point, cases))
+    for topology in ("separate", "midpoint"):
+        # Off-null phase at the same material and drive, as in emit().
+        cal = sampled(travel_case(topology, 10))
+        phase = cmath.phase(fundamental(v[0] for v in cal) / fundamental(v[1] for v in cal))
+        for case, (values, saturation) in zip(cases, points):
+            if case.topology != topology:
+                continue
+            expected, _, _ = oracle(case, values, phase)
+            writer.writerow(("travel", topology, case.x_um, int(case.x_um in TRAVEL_FIT_UM),
+                             phase, *case.fixed_gains, expected.real, expected.imag, saturation))
+            writer.writerows(("sample", a, b) for a, b in values)
+
+
 def main():
+    if sys.argv[1:] == ["travel"]:
+        emit_travel(csv.writer(sys.stdout))
+        return
+    if sys.argv[1:]:
+        sys.exit("usage: physical_firmware_study.py [travel]")
     emit(csv.writer(sys.stdout))
 
 

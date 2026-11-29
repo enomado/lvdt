@@ -97,29 +97,36 @@ struct Study {
     loss:        Vec<[f64; 2]>,
 }
 
+/// CSV records of `scripts/physical_firmware_study.py` with the given arguments.
+fn model_fixture(args: &[&str]) -> String {
+    let output = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/scripts/physical_firmware_study.py"
+        ))
+        .args(args)
+        .output()
+        .expect("Python 3 coupled transient model");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
 fn study() -> &'static Study {
     static STUDY: OnceLock<Study> = OnceLock::new();
     STUDY.get_or_init(|| {
-        let output = Command::new("python3")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .arg(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/scripts/physical_firmware_study.py"
-            ))
-            .output()
-            .expect("Python 3 coupled transient model");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let fixture = model_fixture(&[]);
         let mut result = Study {
             cases:       Vec::new(),
             drive_steps: Vec::new(),
             loss:        Vec::new(),
         };
         let mut loss = false;
-        for line in String::from_utf8(output.stdout).unwrap().lines() {
+        for line in fixture.lines() {
             let f: Vec<_> = line.split(',').collect();
             let number = |k: usize| f[k].parse::<f64>().unwrap();
             let mode = |k: usize| {
@@ -670,6 +677,44 @@ impl Drop for MeasurementFile {
     }
 }
 
+/// Stationary plateaus recorded at PGA ×2/×4. One omitted block between
+/// plateaus starts a fresh window, so each plateau yields one frame.
+fn plateau_recording(periods: &[AdcSampleBuffer]) -> Vec<u8> {
+    let blocks = SMOOTHING_BLOCKS + 2;
+    let mut recording = Vec::new();
+    for (index, period) in periods.iter().enumerate() {
+        let first = 1 + index as u32 * (blocks + 1);
+        for block in first..first + blocks {
+            recording.extend(block.to_le_bytes());
+            recording.extend([2, 4]);
+            for word in period {
+                recording.extend(word.to_le_bytes());
+            }
+        }
+    }
+    recording
+}
+
+fn field(line: &str, key: &str) -> f64 {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix(key))
+        .unwrap_or_else(|| panic!("{key} missing: {line}"))
+        .parse::<f64>()
+        .unwrap()
+}
+
+/// Writes the point table and returns the `mechanical-calibration` summary.
+fn mechanical_calibration(path: &MeasurementFile, points: &str) -> String {
+    fs::write(&path.0, points).unwrap();
+    let fit = Command::new(env!("CARGO_BIN_EXE_lvdt"))
+        .arg("mechanical-calibration")
+        .arg(&path.0)
+        .output()
+        .unwrap();
+    assert!(fit.status.success(), "{fit:?}");
+    String::from_utf8(fit.stdout).unwrap()
+}
+
 #[test]
 fn mechanical_calibration_preserves_displacement_on_held_out_model_positions() {
     let path =
@@ -677,40 +722,25 @@ fn mechanical_calibration_preserves_displacement_on_held_out_model_positions() {
     // The model solves the loaded windings at each of these coordinates.
     // Fit three independently placed plateaus and check three others, including the centre.
     let coordinates = [-10, 5, 10, -5, 0, 7, 30];
-    let blocks = SMOOTHING_BLOCKS + 2;
     for (mode, slope_sign) in [("separate", -1.), ("midpoint", 1.)] {
         let setup = &case(&format!("{mode}_10")).setup;
-        let mut recording = Vec::new();
         let pga = Pga::new(PgaGain::X2, PgaGain::X4);
-        for (index, position) in coordinates.into_iter().enumerate() {
-            let stimulus = case(&format!("{mode}_{position}"));
-            let period = adc_words(&pga, setup.fixed, &stimulus.samples, 0, 0., 0.);
-            // Omit a block between stationary plateaus to start a fresh window.
-            let first = 1 + index as u32 * (blocks + 1);
-            for block in first..first + blocks {
-                recording.extend(block.to_le_bytes());
-                recording.extend([2, 4]);
-                for word in period {
-                    recording.extend(word.to_le_bytes());
-                }
-            }
-        }
+        let mut periods: Vec<_> = coordinates
+            .into_iter()
+            .map(|position| {
+                adc_words(
+                    &pga,
+                    setup.fixed,
+                    &case(&format!("{mode}_{position}")).samples,
+                    0,
+                    0.,
+                    0.,
+                )
+            })
+            .collect();
         // A missing signal or reference cannot produce a displacement.
-        let first = 1 + coordinates.len() as u32 * (blocks + 1);
-        for block in first..first + blocks {
-            recording.extend(block.to_le_bytes());
-            recording.extend([2, 4]);
-            for _ in 0..LUT_LEN {
-                recording.extend(pack_dual_adc(2048, 2048).to_le_bytes());
-            }
-        }
-        let field = |line: &str, key: &str| {
-            line.split_whitespace()
-                .find_map(|field| field.strip_prefix(key))
-                .unwrap_or_else(|| panic!("{key} missing: {line}"))
-                .parse::<f64>()
-                .unwrap()
-        };
+        periods.push([pack_dual_adc(2048, 2048); LUT_LEN]);
+        let recording = plateau_recording(&periods);
         let electrical = replay_capture(setup, &recording);
         let mut points = format!("lvdt-mechanical-v1 {mode}-ratio\n");
         for (position, line) in coordinates
@@ -720,14 +750,9 @@ fn mechanical_calibration_preserves_displacement_on_held_out_model_positions() {
         {
             points.push_str(&format!("{position} {:.6}\n", field(line, "ratio=")));
         }
-        fs::write(&path.0, points).unwrap();
-        let fit = Command::new(env!("CARGO_BIN_EXE_lvdt"))
-            .arg("mechanical-calibration")
-            .arg(&path.0)
-            .output()
-            .unwrap();
-        assert!(fit.status.success(), "{fit:?}");
-        let summary = String::from_utf8(fit.stdout).unwrap();
+        let summary = mechanical_calibration(&path, &points);
+        assert!(summary.contains(" degree=1 "), "{summary}");
+        assert!(!summary.contains("linear_max_fit_error_um"), "{summary}");
         assert_eq!(field(&summary, "slope_per_um=").signum(), slope_sign);
         assert!(field(&summary, "max_fit_error_um=") < 0.05, "{summary}");
         eprint!("{mode}: {summary}");
@@ -747,6 +772,216 @@ fn mechanical_calibration_preserves_displacement_on_held_out_model_positions() {
         assert!(frames[6].contains(" position_unavailable=OutsideCalibration"));
         assert!(frames[7].contains(" unavailable reason=Measurement("));
         assert!(!frames[7].contains("position_"));
+    }
+}
+
+/// Bench measurement file for the fixed scales and phase of `setup`: signal
+/// on A, normal polarities, nominal PGA stages and the given signal residual
+/// limit. Equivalent to `midpoint-synthetic --synthetic-calibration` apart
+/// from the limits.
+fn nominal_midpoint_profile(setup: &ReadoutSetup, signal_residual_rms_v: f64) -> String {
+    let mut measurements = format!(
+        "format = lvdt-midpoint-v1\nsignal_channel = A\noutput_polarity = normal\n\
+         normalization = reference_ratio\npositive_phase_rad = {}\n\
+         signal.max_residual_rms_v = {signal_residual_rms_v}\nreference.max_residual_rms_v = 0.04\n\
+         reference.min_peak_v = 0.0001\n",
+        setup.phase,
+    );
+    for (channel, name) in ['a', 'b'].into_iter().enumerate() {
+        let scale = 3.3 / 4096. / setup.fixed[channel];
+        measurements.push_str(&format!(
+            "{name}.volts_per_count = {scale}\n{name}.polarity = normal\n"
+        ));
+        for nominal in PgaGain::ALL.map(PgaGain::as_num) {
+            measurements.push_str(&format!(
+                "{name}.pga.{nominal}.gain = {nominal}\n{name}.pga.{nominal}.phase_rad = 0\n"
+            ));
+        }
+    }
+    measurements
+}
+
+/// One stationary position of the saturated travel sweep (`travel` fixture).
+struct TravelPoint {
+    position_um: f64,
+    /// Part of the calibration table; the other positions only check it.
+    fit:         bool,
+    setup:       ReadoutSetup,
+    /// Independent floating projection of the same terminal samples.
+    expected:    f64,
+    /// Largest |J|/Js of any magnetic path over the period.
+    saturation:  f64,
+    samples:     Vec<[f64; 2]>,
+}
+
+fn travel() -> &'static [TravelPoint] {
+    static TRAVEL: OnceLock<Vec<TravelPoint>> = OnceLock::new();
+    TRAVEL.get_or_init(|| {
+        let mut points = Vec::<TravelPoint>::new();
+        for line in model_fixture(&["travel"]).lines() {
+            let f: Vec<_> = line.split(',').collect();
+            let number = |k: usize| f[k].parse::<f64>().unwrap();
+            match f[0] {
+                "travel" => {
+                    points.push(TravelPoint {
+                        position_um: number(2),
+                        fit:         f[3] == "1",
+                        setup:       ReadoutSetup {
+                            mode:  if f[1] == "separate" {
+                                ReadoutMode::Separate
+                            } else {
+                                ReadoutMode::Midpoint
+                            },
+                            swap:  false,
+                            phase: number(4) as f32,
+                            fixed: [number(5), number(6)],
+                        },
+                        expected:    number(7),
+                        saturation:  number(9),
+                        samples:     Vec::new(),
+                    })
+                }
+                "sample" => points.last_mut().unwrap().samples.push([number(1), number(2)]),
+                _ => panic!("unknown travel record"),
+            }
+        }
+        assert_eq!(points.len(), 28);
+        assert!(points.iter().all(|p| p.samples.len() == LUT_LEN));
+        points
+    })
+}
+
+#[test]
+fn polynomial_mechanical_calibration_removes_saturated_travel_nonlinearity() {
+    let path = MeasurementFile(std::env::temp_dir().join(format!("lvdt-travel-{}.txt", std::process::id())));
+    let profile =
+        MeasurementFile(std::env::temp_dir().join(format!("lvdt-travel-profile-{}.txt", std::process::id())));
+    for mode in [ReadoutMode::Separate, ReadoutMode::Midpoint] {
+        let name = if mode == ReadoutMode::Separate {
+            "separate"
+        } else {
+            "midpoint"
+        };
+        let points: Vec<_> = travel().iter().filter(|p| p.setup.mode == mode).collect();
+        // Both ends of the ±70 µm sweep drive the core close to Js; the centre
+        // stays near half of it.
+        for point in &points {
+            let limit = if point.position_um.abs() == 70. { 0.93 } else { 0. };
+            assert!(
+                point.saturation > limit,
+                "{name} {}: {}",
+                point.position_um,
+                point.saturation
+            );
+        }
+        let setup = &points[0].setup;
+        // Midpoint judges harmonics by the profile's absolute residual limit.
+        // Saturation leaves up to ~80 mV RMS outside the fundamental at the
+        // ends, so the nominal profile gets a limit above it. Separate keeps
+        // its fixed 2 % distortion limit.
+        if mode == ReadoutMode::Midpoint {
+            fs::write(&profile.0, nominal_midpoint_profile(setup, 0.2)).unwrap();
+        }
+        let replay = || {
+            if mode == ReadoutMode::Midpoint {
+                let mut command = Command::new(env!("CARGO_BIN_EXE_lvdt"));
+                command
+                    .args(["adc-replay", "midpoint", "--profile"])
+                    .arg(&profile.0);
+                command
+            } else {
+                replay_command(setup)
+            }
+        };
+        let pga = Pga::new(PgaGain::X2, PgaGain::X4);
+        let periods: Vec<_> = points
+            .iter()
+            .map(|p| {
+                for (channel, gain) in [(0, 2.), (1, 4.)] {
+                    let peak = p
+                        .samples
+                        .iter()
+                        .map(|s| (s[channel] * p.setup.fixed[channel] * gain).abs());
+                    assert!(
+                        peak.fold(0., f64::max) < 1.5,
+                        "ADC clipping at {} µm",
+                        p.position_um
+                    );
+                }
+                adc_words(&pga, p.setup.fixed, &p.samples, 0, 0., 0.)
+            })
+            .collect();
+        let recording = plateau_recording(&periods);
+        let electrical = replay_stdin(&mut replay(), &recording);
+        let ratios: Vec<f64> = electrical
+            .lines()
+            .filter(|l| l.starts_with("frame "))
+            .map(|l| field(l, "ratio="))
+            .collect();
+        assert_eq!(ratios.len(), points.len(), "{electrical}");
+        for (point, ratio) in points.iter().zip(&ratios) {
+            assert!(
+                (ratio - point.expected).abs() < 1e-4,
+                "{name} {} µm: firmware {ratio}, projection {}",
+                point.position_um,
+                point.expected
+            );
+        }
+        // The saturated characteristic is monotone over the whole travel.
+        let mut by_position: Vec<_> = points.iter().zip(&ratios).collect();
+        by_position.sort_by(|a, b| a.0.position_um.total_cmp(&b.0.position_um));
+        let sign = (by_position.last().unwrap().1 - by_position[0].1).signum();
+        assert!(
+            by_position.windows(2).all(|w| sign * (w[1].1 - w[0].1) > 0.),
+            "{name}: {ratios:?}"
+        );
+
+        let mut table = String::new();
+        for (point, ratio) in points.iter().zip(&ratios).filter(|(p, _)| p.fit) {
+            table.push_str(&format!("{} {ratio:.6}\n", point.position_um));
+        }
+        let mut worst = Vec::new();
+        let mut summaries = Vec::new();
+        for header in ["", " degree=3", " degree=5"] {
+            let summary = mechanical_calibration(
+                &path,
+                &format!("lvdt-mechanical-v1 {name}-ratio{header}\n{table}"),
+            );
+            let calibrated = replay_stdin(replay().arg("--mechanical").arg(&path.0), &recording);
+            let frames: Vec<_> = calibrated.lines().filter(|l| l.starts_with("frame ")).collect();
+            assert_eq!(frames.len(), points.len(), "{calibrated}");
+            let mut max_error: f64 = 0.;
+            for (point, line) in points.iter().zip(frames).filter(|(p, _)| !p.fit) {
+                let error = field(line, "position_um=") - point.position_um;
+                eprintln!("{name}{header} x={:+} µm error={error:+.4} µm", point.position_um);
+                max_error = max_error.max(error.abs());
+            }
+            eprint!("{name}: {summary}");
+            worst.push(max_error);
+            summaries.push(summary);
+        }
+        let [linear, cubic, quintic] = worst[..] else {
+            unreachable!()
+        };
+        // The straight line misses the S-shaped characteristic by about 1 µm.
+        // A cubic removes the odd bend of the middle, while the knee near the
+        // saturated ends needs the fifth power. Each summary reports the
+        // line's residual over the same points as nonlinearity.
+        assert!(linear > 0.9, "{name}: linear {linear}");
+        assert!(cubic < linear / 2., "{name}: linear {linear}, cubic {cubic}");
+        assert!(
+            quintic < linear / 5. && quintic < cubic,
+            "{name}: linear {linear}, quintic {quintic}"
+        );
+        for summary in &summaries[1..] {
+            assert_eq!(
+                field(summary, "linear_max_fit_error_um="),
+                field(&summaries[0], "max_fit_error_um=")
+            );
+        }
+        eprintln!(
+            "{name}: held-out max error linear {linear:.4} µm, cubic {cubic:.4} µm, quintic {quintic:.4} µm"
+        );
     }
 }
 
