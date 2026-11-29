@@ -127,7 +127,7 @@ pub const SMOOTHING_BLOCKS: u32 = 64;
 /// a possibly pending completed half. This assumes interrupts serviced within
 /// one DMA period; sampling rejects a missed half or transfer error.
 /// This is acquisition quarantine, separate from the AGC decision lockout.
-const TRANSITION_BLOCKS: u8 = 2;
+pub(crate) const TRANSITION_BLOCKS: u8 = 2;
 
 #[derive(Debug)]
 pub struct MixedGainOutsideQuarantine;

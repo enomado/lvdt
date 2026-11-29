@@ -19,7 +19,9 @@ panic-probe = { version = "1", features = ["print-defmt"] }
 rtic = { version = "2.3", features = ["thumbv7-backend"] }
 rtic-monotonics = { version = "3.1", features = ["cortex-m-systick"] }
 ssd1306 = "0.10"
-stm32g4xx-hal = { version = "0.1.0", default-features = false, features = ["stm32g474", "rt", "defmt", "cordic"] }
+stm32g4xx-hal = { version = "0.1.0", default-features = false, features = ["stm32g474", "rt", "defmt", "cordic", "usb"] }
+usb-device = "0.3"
+usbd-serial = "0.2.2"
 
 [target.'cfg(target_arch = "arm")'.dev-dependencies]
 cortex-m-rt = "0.7"

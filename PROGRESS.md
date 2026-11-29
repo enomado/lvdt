@@ -2,7 +2,7 @@
 
 План: [/home/sc/.claude/plans/vectorized-booping-snowflake.md](/home/sc/.claude/plans/vectorized-booping-snowflake.md)
 
-Цель milestone 1: DAC sine → dual ADC → IQ → локальная индикация/defmt. USB CDC live stream пока не нужен и отложен. Без калибровки, без CAN, без температуры.
+Цель milestone 1: DAC sine → dual ADC → IQ → локальная индикация/defmt. USB CDC добавлен для съёма данных на столе. Без калибровки, без CAN, без температуры.
 
 ## Сделано
 
@@ -13,7 +13,7 @@
   - **G4‑квирк, на котором споткнулись:** `DAC.DHR12Rx` не принимает 16‑битные шинные доступы — halfword‑access даёт AHB ERROR → DMA TEIF → канал самоотключается → DAC латчит DMAUDR1. Лечится `PSIZE=32, MSIZE=16`. DMA читает u16 из LUT и пишет 32‑бит в DAC, старшие 4 бита DAC игнорирует.
   - DMA настроен через PAC напрямую — `stm32g4xx-hal 0.1.0` `into_memory_to_peripheral_transfer` принудительно ставит PSIZE=MSIZE.
   - Также: `EGR.UG` убран (генерил спурьезный TRGO до готовности DMA), DAC.DMAEN1 поднимается **после** DMA channel EN, DAC.SR.DMAUDR1 явно сбрасывается до взведения DMAEN.
-- [x] **USB CDC форматтер.** `usb_cdc::format_sample` пишет строку `seq A_mag_pct A_phase_mrad B_mag_pct B_phase_mrad\r\n`. Тест есть. Сам live stream отложен.
+- [x] **USB CDC форматтер.** `usb_cdc::format_sample` пишет строку `seq A_mag_pct A_phase_mrad B_mag_pct B_phase_mrad\r\n`. Тест есть.
 - [x] **DBGMCU keep‑alive.** В `clocks::configure` ставим `DBGMCU.CR.DBG_SLEEP/STOP/STANDBY = 1`, иначе после первой прошивки idle WFI глушит SWD и STLink V2 без NRST не может прицепиться (приходится BOOT0+reset). После патча — `cargo run` без танцев.
 - [x] **Stage 4 — один ADC1 по триггеру TIM6 — проверено на железе 2026‑04‑28.** ADC1 IN1 (PA0) с замыканием PA4→PA0; CKMODE=HCLK/4 sync (42.5 МГц), `EXTSEL=Tim6Trgo` (= 13), `EXTEN=rising`, single conversion, sample time 24.5 циклов. DMA1 ch2 → `static ADC_BUFFER: [u16; 64]` circular halfword, DMAMUX request 5. HW task `DMA1_CH2` дренит TC и каждые 1024 буфера лоgает min/max/mean/pp.
   - **Результат**: `mean ≈ 2045` (midscale 2048), `pp ≈ 4021` (full scale 4095), TC ≈ 2355/с при расчётных 2500 — синус DAC проходит через ADC до краёв шкалы.
@@ -62,8 +62,8 @@
 - [ ] **Документация.** Держать README/PROGRESS синхронными с текущими pinmap, форматами строк, postponed USB и проверенным поведением на железе.
 - [x] **PAC bring‑up readability.** Настройка ADC разделена на тактирование, общую конфигурацию, стабилизацию питания, калибровку, разрешение ADC, последовательности, взведение DMA и запуск. Порядок и первый кадр №66 проверены на штатном ELF в Renode. [Результаты и проверки](docs/PLAN_refresh_2026-11-28.md#очередь-исполнения).
 
-## Отложено
-- [ ] **USB CDC live stream.** Форматтер `usb_cdc::format_sample` покрыт тестом. Для подключения потока нужно вернуть USB-зависимости и добавить задачи USB_LP и `usb_writer`.
+- [x] **USB CDC live stream.** `USB_LP` и `usb_writer` передают строки измерения, сырые блоки ADC с PGA и накопленный счётчик потерь. ARM dev/release собраны с `--locked`. Штатный ELF в Renode выдаёт кадр №66, а выгрузка сырых блоков воспроизводит его в `adc-replay --block-gains`. [Формат потока](docs/ADC_REPLAY.md#поток-usb-cdc), [стоимость IRQ](docs/PERFORMANCE.md#usb-cdc-сессия-34).
+  Проверка на плате ждёт стола. [Пункт проверки](docs/PLAN_refresh_2026-11-28.md#очередь-исполнения).
 
 ## Открытые вопросы (из плана)
 

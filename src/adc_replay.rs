@@ -48,13 +48,11 @@ use lvdt::sampling::{
     DmaEvent,
     DmaLoss,
 };
+use lvdt::usb_cdc::MIXED_GAIN_FLAG;
 
 const USAGE: &str = "Использование: lvdt adc-replay <separate|midpoint|midpoint-synthetic> [калибровка] <gain-a gain-b|--block-gains> <файл|->\n\
                      Для midpoint-synthetic: --synthetic-calibration <вольт-на-отсчёт-A> <вольт-на-отсчёт-B> <фаза-в-радианах>.\n\
                      Ступени PGA: 2, 4, 8, 16, 32, 64. Дефис читает stdin. Формат и пример в docs/ADC_REPLAY.md.";
-
-// The remaining seven bits retain the numeric gain A in --block-gains.
-const MIXED_GAIN_FLAG: u8 = 0x80;
 
 const EVIDENCE: DiagnosticEvidence = DiagnosticEvidence {
     excitation: ExcitationEvidence::Unverified,

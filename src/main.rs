@@ -14,7 +14,7 @@ rtic_monotonics::systick_monotonic!(Mono, 1_000);
 #[rtic::app(
     device = stm32g4xx_hal::pac,
     peripherals = true,
-    dispatchers = [SAI, COMP1_2_3, COMP7]
+    dispatchers = [SAI, COMP1_2_3]
 )]
 mod app {
     use embedded_hal::digital::InputPin as _;
@@ -53,23 +53,39 @@ mod app {
         DmaLoss,
         Sampling,
     };
+    use lvdt::usb_cdc::arm::{
+        BusStorage,
+        Port,
+    };
+    use lvdt::usb_cdc::stream::{
+        self,
+        AdcQueue,
+        Capture,
+        SampleQueue,
+        StreamLink,
+        Writer,
+    };
     use lvdt::{
         clocks,
         readout_config,
     };
     use rtic_monotonics::systick::prelude::*;
-    use stm32g4xx_hal::gpio::Input;
+    use stm32g4xx_hal::gpio::gpioa::PA15;
     use stm32g4xx_hal::gpio::gpioc::PC13;
+    use stm32g4xx_hal::gpio::{
+        Debugger,
+        Input,
+    };
     use stm32g4xx_hal::pac::{
         ADC1,
         ADC2,
         ADC12_COMMON,
         DAC1,
         DMA1,
-        GPIOA,
         GPIOB,
         GPIOC,
         I2C1,
+        Interrupt,
         OPAMP,
         TIM6,
     };
@@ -85,6 +101,7 @@ mod app {
     /// Шаг опроса USER‑кнопки. 8 мс — половина DEBOUNCE_MS=15, ловим
     /// фронты надёжно. Опрос прерывает блокирующую передачу кадра OLED.
     const BUTTON_POLL_MS: u32 = 8;
+    static USB_LINK: StreamLink = StreamLink::new();
 
     /// Кнопка USER (K1) на WeAct STM32G47xCxTx Core Board V1.0 — PC13.
     /// Активная **HIGH** (нестандартно для blackpill‑клонов!): по схеме
@@ -112,6 +129,7 @@ mod app {
         latest:       Option<ReadoutFrame>,
         readout_mode: ReadoutMode,
         screen_mode:  ScreenMode,
+        usb:          Port,
     }
 
     #[local]
@@ -124,9 +142,15 @@ mod app {
         pga:         Pga,
         button_pin:  ButtonPin,
         button_fsm:  ButtonFsm,
+        usb_capture: Capture<'static>,
+        usb_tx:      Writer<'static>,
     }
 
-    #[init]
+    #[init(local = [
+        usb_bus: BusStorage = None,
+        adc_queue: AdcQueue = AdcQueue::new(),
+        sample_queue: SampleQueue = SampleQueue::new(),
+    ])]
     fn init(cx: init::Context) -> (Shared, Local) {
         let mut rcc = clocks::configure(cx.device.RCC, cx.device.PWR);
         defmt::info!("lvdt conditioner hello");
@@ -134,13 +158,23 @@ mod app {
 
         Mono::start(cx.core.SYST, clocks::CLOCK_PLAN.sysclk_hz);
 
+        let gpioa = cx.device.GPIOA.split(&mut rcc);
         let ui = configure_ui(
-            cx.device.GPIOA,
+            gpioa.pa15,
             cx.device.GPIOB,
             cx.device.GPIOC,
             cx.device.I2C1,
             &mut rcc,
         );
+        let usb = lvdt::usb_cdc::arm::configure(
+            cx.local.usb_bus,
+            cx.device.USB,
+            cx.device.CRS,
+            gpioa.pa11.into_alternate(),
+            gpioa.pa12.into_alternate(),
+            &mut rcc,
+        );
+        let (usb_capture, usb_tx) = stream::split(&USB_LINK, cx.local.adc_queue, cx.local.sample_queue);
         let signal = configure_signal_chain(
             cx.device.DMA1,
             cx.device.DAC1,
@@ -164,30 +198,38 @@ mod app {
 
         (
             Shared {
-                latest:       None,
+                latest: None,
                 readout_mode: ReadoutMode::Separate,
-                screen_mode:  ScreenMode::default(),
+                screen_mode: ScreenMode::default(),
+                usb,
             },
             Local {
                 _excitation: signal.excitation,
-                _sampling:   signal.sampling,
-                _dma1:       signal.dma1,
-                display:     ui.display,
-                firmware:    Firmware::new(SMOOTHING_BLOCKS, readout_config::midpoint_profile()),
-                pga:         signal.pga,
-                button_pin:  ui.button_pin,
-                button_fsm:  ButtonFsm::new(),
+                _sampling: signal.sampling,
+                _dma1: signal.dma1,
+                display: ui.display,
+                firmware: Firmware::new(SMOOTHING_BLOCKS, readout_config::midpoint_profile()),
+                pga: signal.pga,
+                button_pin: ui.button_pin,
+                button_fsm: ButtonFsm::new(),
+                usb_capture,
+                usb_tx,
             },
         )
     }
 
-    fn configure_ui(gpioa: GPIOA, gpiob: GPIOB, gpioc: GPIOC, i2c1: I2C1, rcc: &mut Rcc) -> UiPeripherals {
-        let gpioa = gpioa.split(rcc);
+    fn configure_ui(
+        pa15: PA15<Debugger>,
+        gpiob: GPIOB,
+        gpioc: GPIOC,
+        i2c1: I2C1,
+        rcc: &mut Rcc,
+    ) -> UiPeripherals {
         let gpiob = gpiob.split(rcc);
         let gpioc = gpioc.split(rcc);
 
         let sda = gpiob.pb9.into_alternate_open_drain();
-        let scl = gpioa.pa15.into_alternate_open_drain();
+        let scl = pa15.into_alternate_open_drain();
         let display = oled::arm::configure(i2c1, sda, scl, rcc, Mono::now);
 
         // USER button K1 = PC13, active HIGH (см. WeAct G474 V1.0 schematic):
@@ -231,7 +273,7 @@ mod app {
     }
 
     #[task(binds = DMA1_CH2, priority = 5,
-           local = [firmware, pga, adc_block: AdcSampleBuffer = [0; lvdt::lut::LUT_LEN]],
+           local = [firmware, pga, usb_capture, adc_block: AdcSampleBuffer = [0; lvdt::lut::LUT_LEN]],
            shared = [latest, readout_mode])]
     fn adc_dma(mut cx: adc_dma::Context) {
         let event = sampling::receive_dma(cx.local.adc_block);
@@ -243,11 +285,13 @@ mod app {
             excitation: ExcitationEvidence::Unverified,
             sensor:     SensorIntegrity::Unverified,
         };
-        match cx
+        let acquired_gains = (cx.local.pga.gain_a(), cx.local.pga.gain_b());
+        let outcome = cx
             .local
             .firmware
-            .push_dma(event, cx.local.pga, selected, evidence)
-        {
+            .push_dma(event, cx.local.pga, selected, evidence);
+        let mut wake_writer = cx.local.usb_capture.record_dma(event, acquired_gains);
+        match outcome {
             DmaEvent::Idle => {}
             DmaEvent::Lost(reason) => {
                 cx.shared.latest.lock(|l| *l = None);
@@ -263,6 +307,11 @@ mod app {
                 }
             }
             DmaEvent::Ready(frame) => {
+                let next_gains = (cx.local.pga.gain_a(), cx.local.pga.gain_b());
+                if acquired_gains != next_gains {
+                    cx.local.usb_capture.gain_changed();
+                }
+                wake_writer |= cx.local.usb_capture.record_sample(frame.window.sample);
                 cx.shared.latest.lock(|l| *l = Some(frame));
                 if frame.window.sample.sequence & 0x3ff < SMOOTHING_BLOCKS {
                     defmt::info!(
@@ -279,6 +328,26 @@ mod app {
                 }
             }
         }
+        if wake_writer {
+            rtic::pend(Interrupt::COMP7);
+        }
+    }
+
+    #[task(binds = USB_LP, priority = 3, shared = [usb])]
+    fn usb_lp(mut cx: usb_lp::Context) {
+        USB_LINK.set_open(cx.shared.usb.lock(Port::poll));
+        rtic::pend(Interrupt::COMP7);
+    }
+
+    // COMP7 is a software-pended IRQ here. A pend during this task causes
+    // another invocation, so a DMA enqueue cannot race with going idle.
+    // Same priority as USB_LP and below DMA. No formatting inside a USB lock.
+    #[task(binds = COMP7, priority = 3, local = [usb_tx], shared = [usb])]
+    fn usb_writer(mut cx: usb_writer::Context) {
+        let in_packet = cx.shared.usb.lock(|port| port.in_packet());
+        cx.local
+            .usb_tx
+            .advance(in_packet, |packet| cx.shared.usb.lock(|port| port.send(packet)));
     }
 
     #[task(priority = 1, local = [display], shared = [latest, readout_mode, screen_mode])]

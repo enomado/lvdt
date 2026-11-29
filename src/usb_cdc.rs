@@ -1,6 +1,11 @@
 use crate::iq::DemodulatedSample;
 
-pub type IqQueue<const N: usize> = heapless::spsc::Queue<DemodulatedSample, N>;
+#[cfg(target_arch = "arm")]
+pub mod arm;
+pub mod stream;
+
+/// The remaining seven bits hold the numeric PGA factor for channel A.
+pub const MIXED_GAIN_FLAG: u8 = 0x80;
 
 /// `seq A_mag_pct A_phase_mrad B_mag_pct B_phase_mrad\r\n`
 ///

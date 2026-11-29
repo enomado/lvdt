@@ -324,6 +324,12 @@ elif request.IsRead:
 // Периферия, для которой при старте достаточно чтения своих записей.
 pwr: Memory.MappedMemory @ sysbus 0x40007000
     size: 0x400
+crs: Memory.MappedMemory @ sysbus 0x40002000
+    size: 0x400
+usb: Memory.MappedMemory @ sysbus 0x40005c00
+    size: 0x400
+usb_pma: Memory.MappedMemory @ sysbus 0x40006000
+    size: 0x400
 syscfg_opamp: Python.PythonPeripheral @ sysbus 0x40010000
     size: 0x400
     initable: true

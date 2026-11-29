@@ -69,7 +69,7 @@ TIM6 TRGO @ ~320 kHz  ⏱️
 | [src/excitation.rs](src/excitation.rs) | TIM6 + DAC1_CH1 + DMA, синус возбуждения 🌊 |
 | [src/sampling.rs](src/sampling.rs) | ADC1/ADC2 dual regular simultaneous + DMA 🎚️ |
 | [src/iq.rs](src/iq.rs)           | Распаковка пар и синхронная IQ‑демодуляция (host‑testable) ➗ |
-| [src/usb_cdc.rs](src/usb_cdc.rs) | Отложенная заготовка форматтера USB CDC 🔌 |
+| [src/usb_cdc.rs](src/usb_cdc.rs) | [Поток USB CDC](docs/ADC_REPLAY.md#поток-usb-cdc) со строками измерения, сырыми блоками и счётчиком потерь. PA11 (D−), PA12 (D+). |
 | [src/button.rs](src/button.rs)   | FSM USER‑кнопки, «фонарные» паттерны S/L/SS/LSS 🔘 |
 | [src/main.rs](src/main.rs)       | RTIC‑приложение, склейка задач и приоритетов 🧵 |
 
@@ -118,7 +118,7 @@ cargo run --release
 - 📐 `lut` — финальные таблицы и тайминги на месте.
 - 🧪 `iq` — распаковка и IQ‑демодуляция покрыты host‑тестами.
 - 🔌 `clocks`, `excitation`, `sampling`, `pga`, `agc` — границы под следующий
-  заход на железе; `usb_cdc` оставлен как отложенная заготовка.
+  заход на железе.
 - 🔘 `button` + 4 режима экрана — host‑тесты зелёные, ждёт проверки на железе.
 - ⚡ Первый bring‑up подтвердил HSE 8 МГц; Stage 6 ждёт проверки OPAMP/PGA на железе.
 
