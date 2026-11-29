@@ -87,8 +87,12 @@ def main():
     checked = subprocess.check_output([
         *debugger, "-ex", "set language rust", "-ex", f"python exec({check_frames!r})",
     ], cwd=root, text=True, timeout=30).splitlines()
+    costs = [line for line in lines if line.startswith(prefix + " IRQ INSTRUCTIONS ")]
+    if len(costs) != 1:
+        raise SystemExit(f"Ожидался один замер стоимости IRQ {prefix}")
     print(passed)
     print(" -> ".join(checked))
+    print(costs[0])
 
 
 if __name__ == "__main__":

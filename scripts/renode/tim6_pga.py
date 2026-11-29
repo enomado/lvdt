@@ -11,6 +11,9 @@ def run_tim6_pga(layout):
     machine = monitor.Machine
     bus = machine.SystemBus
     read, write = bus.ReadDoubleWord, bus.WriteDoubleWord
+    cpu = machine["sysbus.cpu"]
+    # Счётчик должен обновляться на границах входа и возврата из IRQ.
+    cpu.MaximumBlockSize = 1
     ring = boot(bus)
     empty = tuple(bus.ReadBytes(tag_addr, tag_size))
     initial_csrs = tuple(read(address) for address in OPAMP_CSR)
@@ -30,6 +33,8 @@ def run_tim6_pga(layout):
     # происходят между 32-м и 33-м, затем между 34-м и 35-м update.
     before_a, before_b = boundary + 32, boundary + 34
     trace, hook_failures = [], []
+    measured_blocks = (1, 2, 3, mixed_block, hot_start - 1, hot_start)
+    irq_ticks, irq_costs = [], []
     expected_ring = [0] * RING_WORDS
 
     def set_peaks(peaks):
@@ -70,7 +75,18 @@ def run_tim6_pga(layout):
                 "TIM6 #{}: изменились результаты ADC или DMA до готовности пары".format(event))
 
     def on_entry(_cpu, _address):
-        trace.append(("IRQ12", read(TIM6_STEP), read(DMA1_ISR) & ADC_FLAGS))
+        event = read(TIM6_STEP)
+        if event // BLOCK_LEN in measured_blocks:
+            irq_ticks.append(cpu.ExecutedInstructions)
+        trace.append(("IRQ12", event, read(DMA1_ISR) & ADC_FLAGS))
+
+    def on_interrupt_begin(_interrupt):
+        if len(irq_ticks) == 1:
+            hook_failures.append("вложенное прерывание во время замера IRQ12")
+
+    def on_interrupt_end(_interrupt):
+        if len(irq_ticks) == 1:
+            irq_ticks.append(cpu.ExecutedInstructions)
 
     def before_csr(_cpu, address, _width, value):
         try:
@@ -101,8 +117,9 @@ def run_tim6_pga(layout):
     def hex_dump(address, size):
         return BitConverter.ToString(bus.ReadBytes(address, size)).replace("-", "")
 
-    cpu = machine["sysbus.cpu"]
     cpu.AddHook(read(cpu.VectorTableOffset + 4 * IRQ) & ~1, on_entry)
+    cpu.AddHookAtInterruptBegin(on_interrupt_begin)
+    cpu.AddHookAtInterruptEnd(on_interrupt_end)
     for csr in OPAMP_CSR:
         bus.AddWatchpointHook(csr, SysbusAccessWidth.DoubleWord, Access.Write, before_csr)
 
@@ -147,6 +164,11 @@ def run_tim6_pga(layout):
         require(not hook_failures, " / ".join(hook_failures))
         require(trace == expected_trace,
                 "блок #{}: события {}, ожидались {}".format(block, trace, expected_trace))
+        if block in measured_blocks:
+            require(len(irq_ticks) == 2 and irq_ticks[1] > irq_ticks[0],
+                    "блок #{}: не измерен полный IRQ12: {}".format(block, irq_ticks))
+            irq_costs.append("#{}={}".format(block, irq_ticks[1] - irq_ticks[0]))
+            del irq_ticks[:]
         require(read(DMA1_IFCR) == flag and not read(DMA1_ISR) & ADC_FLAGS
                 and not read(DMA_IRQ_LINE) and not read(NVIC_ISPR0) & IRQ12_BIT,
                 "блок #{}: неверное подтверждение IRQ12".format(block))
@@ -168,6 +190,7 @@ def run_tim6_pga(layout):
                 block, block, gains[0], gains[1], ratio,
                 hex_dump(frame_addr, frame_size), hex_dump(half, 4 * BLOCK_LEN)))
 
+    print("LVDT TIM6 PGA IRQ INSTRUCTIONS " + " ".join(irq_costs))
     print("LVDT TIM6 PGA PASS (TC #{}, A x4/B x2 at TIM6 #{}-{}, last pair completed after OPAMP2 write; "
           "HT #{}, next TC #{}, "
           "hold at block #{}, down at block #{})".format(

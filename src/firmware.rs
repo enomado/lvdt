@@ -221,10 +221,14 @@ impl Firmware {
                 DmaEvent::Lost(reason)
             }
             DmaEvent::Ready(block) => {
+                // Quarantine still consumes a successfully acquired period.
                 self.dma_sequence = self.dma_sequence.wrapping_add(1);
-                let sample = demodulate_block(block, self.dma_sequence);
                 self.select_mode(mode);
-                match self.push(sample, pga, evidence) {
+                let Some(gains) = self.prepare_block(pga) else {
+                    return DmaEvent::Idle;
+                };
+                let sample = demodulate_block(block, self.dma_sequence);
+                match self.accumulate_block(sample, gains, pga, evidence) {
                     Some(frame) => DmaEvent::Ready(frame),
                     None => DmaEvent::Idle,
                 }
@@ -241,6 +245,12 @@ impl Firmware {
         pga: &mut G,
         evidence: DiagnosticEvidence,
     ) -> Option<ReadoutFrame> {
+        let gains = self.prepare_block(pga)?;
+        self.accumulate_block(sample, gains, pga, evidence)
+    }
+
+    /// Capture the acquired gains and consume one period of any quarantine.
+    fn prepare_block(&mut self, pga: &impl GainControl) -> Option<(PgaGain, PgaGain)> {
         let gains = (pga.gain_a(), pga.gain_b());
         if self.gains.is_some_and(|previous| previous != gains) {
             self.invalidate();
@@ -251,6 +261,16 @@ impl Firmware {
             self.discard -= 1;
             return None;
         }
+        Some(gains)
+    }
+
+    fn accumulate_block<G: GainControl>(
+        &mut self,
+        sample: DemodulatedSample,
+        gains: (PgaGain, PgaGain),
+        pga: &mut G,
+        evidence: DiagnosticEvidence,
+    ) -> Option<ReadoutFrame> {
         self.accum.push(&sample);
         self.evidence = Some(match self.evidence {
             None => evidence,

@@ -48,6 +48,10 @@ use lvdt::measurement::{
     VoltsPerAdcCount,
 };
 use lvdt::pga::PgaGain;
+use lvdt::sampling::{
+    AdcSampleBuffer,
+    DmaEvent,
+};
 
 const UNVERIFIED: DiagnosticEvidence = DiagnosticEvidence {
     excitation: ExcitationEvidence::Unverified,
@@ -89,7 +93,7 @@ impl GainControl for Pga {
     }
 }
 
-fn capture(pga: &Pga, waves: [Wave; 2], sequence: u32) -> MeasuredWindow {
+fn adc_block(pga: &Pga, waves: [Wave; 2]) -> AdcSampleBuffer {
     let mut block = [0; LUT_LEN];
     for (k, pair) in block.iter_mut().enumerate() {
         let angle = std::f64::consts::TAU * k as f64 / LUT_LEN as f64;
@@ -99,8 +103,12 @@ fn capture(pga: &Pga, waves: [Wave; 2], sequence: u32) -> MeasuredWindow {
         };
         *pair = pack_dual_adc(quantize(waves[0], pga.0), quantize(waves[1], pga.1));
     }
+    block
+}
+
+fn capture(pga: &Pga, waves: [Wave; 2], sequence: u32) -> MeasuredWindow {
     MeasuredWindow {
-        sample: demodulate_block(&block, sequence),
+        sample: demodulate_block(&adc_block(pga, waves), sequence),
         gain_a: pga.0,
         gain_b: pga.1,
     }
@@ -277,6 +285,37 @@ fn lost_blocks_mode_changes_and_external_gain_changes_drop_partial_windows() {
     };
     assert_eq!(frame.window.gain_a, PgaGain::X4);
     assert!((value.difference_over_sum.0 - 0.2).abs() < 0.0002);
+}
+
+#[test]
+fn dma_mode_change_counts_quarantine_and_restarts_the_partial_window() {
+    let mut firmware = Firmware::new(3, Some(ideal_profile(0.0)));
+    let mut pga = Pga(PgaGain::X2, PgaGain::X2);
+    let old = adc_block(&pga, [Wave::polar(0.4, 0.0), Wave::polar(0.2, 0.0)]);
+    let fresh = adc_block(&pga, [Wave::polar(0.25, 0.0), Wave::polar(0.35, 0.0)]);
+    let clipped = [0; LUT_LEN];
+    let (separate, midpoint) = (ReadoutMode::Separate, ReadoutMode::Midpoint);
+
+    // Two startup periods and one period of a Separate window.
+    for _ in 0..3 {
+        let event = firmware.push_dma(DmaEvent::Ready(&old), &mut pga, separate, UNVERIFIED);
+        assert!(matches!(event, DmaEvent::Idle));
+    }
+    let event = firmware.push_dma(DmaEvent::Idle, &mut pga, midpoint, UNVERIFIED);
+    assert!(matches!(event, DmaEvent::Idle));
+    assert_eq!(firmware.mode(), separate);
+
+    for block in [&clipped, &clipped, &fresh, &fresh] {
+        let event = firmware.push_dma(DmaEvent::Ready(block), &mut pga, midpoint, UNVERIFIED);
+        assert!(matches!(event, DmaEvent::Idle));
+    }
+    let event = firmware.push_dma(DmaEvent::Ready(&fresh), &mut pga, midpoint, UNVERIFIED);
+    let DmaEvent::Ready(frame) = event else {
+        panic!("first complete Midpoint window");
+    };
+    assert_eq!(frame.mode, midpoint);
+    assert!(frame.reading.is_ok());
+    assert_eq!(frame.window.sample, demodulate_block(&fresh, 8));
 }
 
 #[test]
