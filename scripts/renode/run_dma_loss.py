@@ -67,12 +67,23 @@ for block, sequence, a, b, expected_ratio, dump in frames:
             actual = int(sample[group][name])
             if actual != expected:
                 raise gdb.GdbError(f"Кадр {sequence}: {group}.{name}={actual}, ожидалось {expected}")
-    measurement = payload(frame["reading"], "Ok")
-    ratio = float(payload(measurement["electrical"], "Separate")["difference_over_sum"]["__0"])
-    if not abs(ratio - expected_ratio) < 0.001:
-        raise gdb.GdbError(f"Кадр {sequence}: отношение {ratio}, ожидалось {expected_ratio}")
+    if expected_ratio is None:
+        measurement_error = payload(payload(frame["reading"], "Err"), "Measurement")
+        variant = f"{measurement_error.type}::Input"
+        if not measurement_error.format_string(raw=True).startswith((variant + "{", variant + " {")):
+            raise gdb.GdbError(f"Кадр {sequence}: ожидался Input, получено {measurement_error}")
+        error = measurement_error["Input"]
+        channel = str(error["channel"]).rsplit("::", 1)[-1]
+        fault = str(error["fault"]).rsplit("::", 1)[-1]
+        outcome = f"unavailable reason=Measurement(Input {{ channel: {channel}, fault: {fault} }})"
+    else:
+        measurement = payload(frame["reading"], "Ok")
+        ratio = float(payload(measurement["electrical"], "Separate")["difference_over_sum"]["__0"])
+        if not abs(ratio - expected_ratio) < 0.001:
+            raise gdb.GdbError(f"Кадр {sequence}: отношение {ratio}, ожидалось {expected_ratio}")
+        outcome = f"ratio={ratio:+.6f}"
     print(f"frame block={block} sequence={actual_sequence} mode=Separate"
-          f" gain_a={gains[0]} gain_b={gains[1]} ratio={ratio:+.6f}")
+          f" gain_a={gains[0]} gain_b={gains[1]} {outcome}")
 """
 
 

@@ -182,20 +182,36 @@ fn case(name: &str) -> &'static Case {
     study().cases.iter().find(|c| c.name == name).unwrap()
 }
 
-struct Pga(PgaGain, PgaGain);
+struct Pga {
+    a:      PgaGain,
+    b:      PgaGain,
+    writes: [u32; 2],
+}
+
+impl Pga {
+    fn new(a: PgaGain, b: PgaGain) -> Self {
+        Self { a, b, writes: [0; 2] }
+    }
+
+    fn gains(&self) -> (PgaGain, PgaGain) {
+        (self.a, self.b)
+    }
+}
 
 impl GainControl for Pga {
     fn gain_a(&self) -> PgaGain {
-        self.0
+        self.a
     }
     fn gain_b(&self) -> PgaGain {
-        self.1
+        self.b
     }
     fn set_gain_a(&mut self, gain: PgaGain) {
-        self.0 = gain;
+        self.writes[0] += 1;
+        self.a = gain;
     }
     fn set_gain_b(&mut self, gain: PgaGain) {
-        self.1 = gain;
+        self.writes[1] += 1;
+        self.b = gain;
     }
 }
 
@@ -273,7 +289,7 @@ fn adc_words(
                 * gain.as_num() as f64;
             (ADC_MID_SCALE + (v * 4096. / 3.3).round() as i32).clamp(0, 4095) as u16
         };
-        *pair = pack_dual_adc(code(0, pga.0), code(1, pga.1));
+        *pair = pack_dual_adc(code(0, pga.a), code(1, pga.b));
     }
     packed
 }
@@ -308,7 +324,7 @@ fn run(case: &Case, start: PgaGain, noise: f64, dc: f64, normalization: Midpoint
         0.04
     };
     let mut firmware = firmware(case, residual, normalization);
-    let mut pga = Pga(start, start);
+    let mut pga = Pga::new(start, start);
     let mut frames = Vec::new();
     let mut changes = 0;
     let mut last_change = 0;
@@ -316,7 +332,7 @@ fn run(case: &Case, start: PgaGain, noise: f64, dc: f64, normalization: Midpoint
     // 5 steps at most, each <=2 windows plus two discarded periods. 1024
     // periods is a bounded convergence check, not an unbounded settling loop.
     for sequence in 0..1024 {
-        let old = (pga.0, pga.1);
+        let old = pga.gains();
         if let Some(frame) = firmware.push(
             adc(&pga, case.setup.fixed, &case.samples, sequence, noise, dc),
             &mut pga,
@@ -331,7 +347,7 @@ fn run(case: &Case, start: PgaGain, noise: f64, dc: f64, normalization: Midpoint
             previous_frame = Some(sequence);
             frames.push(frame);
         }
-        if old != (pga.0, pga.1) {
+        if old != pga.gains() {
             changes += 1;
             last_change = sequence;
         }
@@ -342,7 +358,7 @@ fn run(case: &Case, start: PgaGain, noise: f64, dc: f64, normalization: Midpoint
     Run {
         frames,
         changes,
-        gains: (pga.0, pga.1),
+        gains: pga.gains(),
     }
 }
 
@@ -492,7 +508,7 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
         assert_eq!(initial.setup.fixed, moved.setup.fixed);
         assert_eq!(initial.setup.phase, moved.setup.phase);
         let mut firmware = firmware(initial, 0.04, MidpointNormalization::ReferencePeakRatio);
-        let mut pga = Pga(before.0, before.1);
+        let mut pga = Pga::new(before.0, before.1);
         let mut recording = Vec::new();
         let mut expected_lines = Vec::new();
 
@@ -507,7 +523,7 @@ fn physical_position_and_drive_step_preserves_signed_windows_across_agc() {
             };
             if block == EXTERNAL_CHANGE {
                 // An external PGA change interrupts an already partial window.
-                pga = Pga(before.0, before.1);
+                pga = Pga::new(before.0, before.1);
             }
             // Both settling blocks after either change rail A. Their metadata
             // carries the new PGA pair from the first affected block.
@@ -684,7 +700,7 @@ fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
                 MidpointNormalization::ReferencePeakRatio,
                 SMOOTHING_BLOCKS,
             );
-            let mut pga = Pga(X4, X4);
+            let mut pga = Pga::new(X4, X4);
             let mut window = Vec::new();
 
             for block in 1_u32..=fresh_frame {
@@ -693,12 +709,16 @@ fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
                     Some(offset) => transition.get(offset as usize).unwrap_or(settled),
                 };
                 let acquired = if block <= MIXED_FRAME { X4 } else { next_gain };
-                assert_eq!((pga.0, pga.1), (acquired, acquired));
+                assert_eq!(pga.gains(), (acquired, acquired));
                 let words = adc_words(&pga, setup.fixed, values, block, 0., 0.);
                 if (3..=MIXED_FRAME).contains(&block) || block > fresh_frame - SMOOTHING_BLOCKS {
                     window.push(words);
                 }
                 let event = firmware.push_dma(DmaEvent::Ready(&words), &mut pga, setup.mode, UNKNOWN);
+                assert_eq!(
+                    pga.writes,
+                    [u32::from(next_gain == X8 && block >= MIXED_FRAME); 2]
+                );
                 if block != MIXED_FRAME && block != fresh_frame {
                     assert!(
                         matches!(event, DmaEvent::Idle),
@@ -713,11 +733,30 @@ fn physical_excitation_step_inside_window_advances_state_and_drives_agc() {
                 assert_eq!(frame.mode, setup.mode);
                 assert_eq!(frame.window.sample.sequence, block);
                 assert_eq!((frame.window.gain_a, frame.window.gain_b), (acquired, acquired));
-                assert_eq!((pga.0, pga.1), (next_gain, next_gain));
+                assert_eq!(pga.gains(), (next_gain, next_gain));
                 assert_eq!(window.len(), SMOOTHING_BLOCKS as usize);
                 let sample = &frame.window.sample;
                 let (iq, projection_error) = check_adc_iq(sample, &window);
                 window.clear();
+
+                if setup.mode == ReadoutMode::Separate {
+                    let result = match frame.reading {
+                        Ok(value) => format!("ratio={:+.6}", electrical_components(value)[0]),
+                        Err(reason) => format!("unavailable reason={reason:?}"),
+                    };
+                    // run_drive_step.py compares the integer frame and per-channel writes.
+                    println!(
+                        "DRIVE STEP {change_block} {block} {} {} {} {} {} {} {} {} {result}",
+                        frame.window.gain_a.as_num(),
+                        frame.window.gain_b.as_num(),
+                        pga.writes[0],
+                        pga.writes[1],
+                        sample.a.i,
+                        sample.a.q,
+                        sample.b.i,
+                        sample.b.q,
+                    );
+                }
 
                 if block == MIXED_FRAME {
                     let result = if next_gain == X8 {
@@ -810,8 +849,8 @@ fn physical_noisy_window_reduces_error_against_single_period_measurements() {
     let mut averaged = firmware(case, 0.04, MidpointNormalization::ReferencePeakRatio);
     // Same configured Readout and ADC samples; only accumulation length differs.
     let mut single = firmware_with_blocks(&case.setup, 0.04, MidpointNormalization::ReferencePeakRatio, 1);
-    let mut long_pga = Pga(PgaGain::X8, PgaGain::X4);
-    let mut short_pga = Pga(PgaGain::X8, PgaGain::X4);
+    let mut long_pga = Pga::new(PgaGain::X8, PgaGain::X4);
+    let mut short_pga = Pga::new(PgaGain::X8, PgaGain::X4);
     let mut squared_error = 0.;
     let mut count = 0;
     let mut average = None;
@@ -830,8 +869,8 @@ fn physical_noisy_window_reduces_error_against_single_period_measurements() {
             squared_error += (v[0] - case.expected[0]).powi(2) + v[1].powi(2);
             count += 1;
         }
-        assert_eq!((long_pga.0, long_pga.1), (PgaGain::X8, PgaGain::X4));
-        assert_eq!((short_pga.0, short_pga.1), (PgaGain::X8, PgaGain::X4));
+        assert_eq!(long_pga.gains(), (PgaGain::X8, PgaGain::X4));
+        assert_eq!(short_pga.gains(), (PgaGain::X8, PgaGain::X4));
     }
     assert_eq!(count, 64);
     let v = reading(&average.unwrap());
@@ -850,7 +889,7 @@ fn independently_confirmed_physical_centre_is_valid_but_open_lead_stays_unverifi
     let open = case("midpoint_open");
     assert_eq!(centre.samples, open.samples);
     let mut firmware = firmware(centre, 0.04, MidpointNormalization::ReferencePeakRatio);
-    let mut pga = Pga(PgaGain::X64, PgaGain::X4);
+    let mut pga = Pga::new(PgaGain::X64, PgaGain::X4);
     let mut frame = None;
     for sequence in 0..66 {
         frame = firmware.push(
@@ -900,7 +939,7 @@ fn clipping_from_loaded_model_is_rejected_then_agc_recovers_with_new_adc_gains()
 fn physical_source_loss_and_open_signal_lead_do_not_become_verified_nulls() {
     let case = case("midpoint_nonlinear_512");
     let mut firmware = firmware(case, 0.04, MidpointNormalization::ReferencePeakRatio);
-    let mut pga = Pga(PgaGain::X2, PgaGain::X2);
+    let mut pga = Pga::new(PgaGain::X2, PgaGain::X2);
     // First acquire a normal physical window. Continue the magnetic model from
     // exactly its final settled state through all 66 source-off periods.
     for sequence in 0..66 {
@@ -955,7 +994,7 @@ fn physical_source_loss_and_open_signal_lead_do_not_become_verified_nulls() {
     ] {
         let case = self::case(name);
         let mut firmware = self::firmware(case, 0.04, MidpointNormalization::ReferencePeakRatio);
-        let mut pga = Pga(PgaGain::X2, PgaGain::X2);
+        let mut pga = Pga::new(PgaGain::X2, PgaGain::X2);
         let mut frame = None;
         let values = if evidence.excitation == ExcitationEvidence::Absent {
             &study().loss[study().loss.len() - LUT_LEN..]

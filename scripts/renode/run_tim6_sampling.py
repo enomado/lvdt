@@ -9,16 +9,14 @@ import subprocess
 from run_dma_loss import GDB_FRAMES, GDB_LAYOUT, build_lvdt, decode_frame_dumps
 
 
-def run_renode(renode, here, elf, scenario, arguments, prefix):
+def run_renode(renode, here, elf, scenario, arguments, prefix, dependencies=()):
     command = (
         f'logLevel 2; mach create "lvdt_{scenario}"; '
         f'machine LoadPlatformDescription "{here / "dma_loss.repl"}"; '
         f'sysbus LoadELF "{elf}"; sysbus.cpu VectorTableOffset 0x08000000; '
-        f'include "{here / "dma_loss.py"}"; '
-        f'include "{here / "tim6_sampling.py"}"; '
     )
-    if scenario == "tim6_pga":
-        command += f'include "{here / "tim6_pga.py"}"; '
+    for script in ("dma_loss", *dependencies, scenario):
+        command += f'include "{here / (script + ".py")}"; '
     command += f'run_{scenario}{arguments}; quit'
     try:
         result = subprocess.run([
@@ -30,7 +28,7 @@ def run_renode(renode, here, elf, scenario, arguments, prefix):
     lines = [line.strip() for line in result.stdout.splitlines()]
     passed = [line for line in lines if line.startswith(prefix + " PASS ")]
     if result.returncode or len(passed) != 1 or any(prefix + " FAIL" in line for line in lines):
-        print(result.stdout)
+        print("\n".join(line for line in lines if not line.startswith(prefix + " ADC BLOCK ")))
         raise SystemExit(f"Сценарий {scenario} в Renode не прошёл")
     return passed[0], lines
 
@@ -75,7 +73,8 @@ def main():
     ], cwd=root, text=True, timeout=30)
     layout = " ".join(str(int(value)) for value in layout.split())
     prefix = "LVDT TIM6 PGA"
-    passed, lines = run_renode(renode, here, elf, "tim6_pga", f' "{layout}"', prefix)
+    passed, lines = run_renode(renode, here, elf, "tim6_pga", f' "{layout}"', prefix,
+                              dependencies=("tim6_sampling",))
     dumps = [line.removeprefix(prefix + " FRAME ").rsplit(maxsplit=1)
              for line in lines if line.startswith(prefix + " FRAME ")]
     if len(dumps) != 3:

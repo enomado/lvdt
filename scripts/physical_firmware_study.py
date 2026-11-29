@@ -154,16 +154,23 @@ def cases():
     yield Case("midpoint_open", open_lead=True)
 
 
+def excitation_step_fixture(topology):
+    # Match both ADC paths to the AGC range at an initial x4. The source
+    # monitor is ideal and the fixed front-end scales are synthetic.
+    fixed = {"separate": (.28, .28), "midpoint": (5.8, .42)}[topology]
+    case = Case("drive_step", topology, nonlinear=True, steps=256)
+    before, cycles = excitation_transition(case, .2)
+    periods = [transition_adc_period(case, cycle) for cycle in
+               (before.samples, *cycles)]
+    return case, fixed, periods
+
+
 def emit_excitation_steps(writer):
-    for topology, fixed in (("separate", (.28, .28)), ("midpoint", (5.8, .42))):
-        # Match both ADC paths to the AGC range at an initial x4. The source
-        # monitor is ideal and the fixed front-end scales are synthetic.
-        case = Case("drive_step", topology, nonlinear=True, steps=256)
-        before, cycles = excitation_transition(case, .2)
-        initial = transition_adc_period(case, before.samples)
+    for topology in ("separate", "midpoint"):
+        case, fixed, periods = excitation_step_fixture(topology)
+        initial = periods[0]
         phase = cmath.phase(fundamental(v[0] for v in initial) /
                             fundamental(v[1] for v in initial))
-        periods = [initial, *(transition_adc_period(case, cycle) for cycle in cycles)]
         settled, _, _ = oracle(case, periods[-1], phase)
         writer.writerow(("drive_step", topology, phase, *fixed, settled.real, settled.imag))
         for period in periods:
