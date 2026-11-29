@@ -2,7 +2,8 @@
 # Сценарий монитора Renode, загружается после dma_loss.py и tim6_sampling.py.
 
 PGA_INPUT_PEAKS = 0x500003ec
-OLD_PEAKS, TRANSITION_PEAKS, HOT_PEAKS = (100, 180), (540, 900), (450, 250)
+WEAK_PEAKS, TRANSITION_PEAKS, HOT_PEAKS = (100, 180), (540, 900), (450, 250)
+DOWN_TRANSITION_PEAKS = ((900, 100), (300, 950))
 OLD_GAINS, MIXED_GAINS, RAISED_GAINS = (2, 2), (4, 2), (4, 4)
 MIXED_GAIN_FLAG = 0x80  # Старший бит байта PGA A в --block-gains.
 
@@ -27,8 +28,11 @@ def run_tim6_pga(layout):
     first = QUARANTINE + WINDOW
     mixed_block = first + 1
     hot_start = first + QUARANTINE + 1
-    locked_frame = first + QUARANTINE + WINDOW
-    down_frame = locked_frame + WINDOW
+    locked_hot_frame = first + QUARANTINE + WINDOW
+    down_frame = locked_hot_frame + WINDOW
+    locked_weak_frame = down_frame + QUARANTINE + WINDOW
+    raise_again_frame = locked_weak_frame + WINDOW
+    frame_blocks = (first, locked_hot_frame, down_frame, locked_weak_frame, raise_again_frame)
     boundary = first * BLOCK_LEN
     # Время модели — целые периоды TIM6 от TC блока 66. Записи CSR
     # происходят между 32-м и 33-м, затем между 34-м и 35-м update.
@@ -126,19 +130,21 @@ def run_tim6_pga(layout):
     for csr in OPAMP_CSR:
         bus.AddWatchpointHook(csr, SysbusAccessWidth.DoubleWord, Access.Write, before_csr)
 
-    set_peaks(OLD_PEAKS)
+    expected_writes, expected_csrs = (1, 1), initial_csrs
     latest = 0
-    for block in range(1, down_frame + 1):
-        if block == hot_start:
-            set_peaks(HOT_PEAKS)
-        if block <= first:
-            peaks, gains = OLD_PEAKS, OLD_GAINS
-        elif block < hot_start:
-            peaks, gains = TRANSITION_PEAKS, RAISED_GAINS
-        else:
+    for block in range(1, raise_again_frame + 1):
+        gains = RAISED_GAINS if first < block <= down_frame else OLD_GAINS
+        peaks = WEAK_PEAKS
+        if first < block < hot_start:
+            peaks = TRANSITION_PEAKS
+        elif hot_start <= block <= down_frame:
             # При x4 пик A равен 1800 (выше 75% шкалы без клиппинга),
             # а пик B равен 1000 и сам по себе не требует смены PGA.
-            peaks, gains = HOT_PEAKS, RAISED_GAINS
+            peaks = HOT_PEAKS
+        elif down_frame < block <= down_frame + QUARANTINE:
+            # Оба перехода различимы в кольце и при случайном попадании в окно.
+            peaks = DOWN_TRANSITION_PEAKS[block - down_frame - 1]
+        set_peaks(peaks)
         start = before_b if block == mixed_block else (block - 1) * BLOCK_LEN
         end = block * BLOCK_LEN
         for event in range(start + 1, end + 1):
@@ -163,16 +169,18 @@ def run_tim6_pga(layout):
         # Пока IRQ №66 меняет CSR, complete уже запишет первые отсчёты №67.
         block_gains.clear()
         expected_trace = [("IRQ12", end, flag)]
-        expected_writes, expected_csrs = (2, 2), raised_csrs
-        if block < first:
-            expected_writes, expected_csrs = (1, 1), initial_csrs
         if block == first:
             expected_trace.extend([("CSR", 1, before_a, raised_csrs[0]),
                                    ("CSR", 2, before_b, raised_csrs[1])])
-        if block == down_frame:
+            expected_writes, expected_csrs = (2, 2), raised_csrs
+        elif block == down_frame:
             expected_trace.extend([("CSR", 1, end, initial_csrs[0]),
                                    ("CSR", 2, end, initial_csrs[1])])
             expected_writes, expected_csrs = (3, 3), initial_csrs
+        elif block == raise_again_frame:
+            expected_trace.extend([("CSR", 1, end, raised_csrs[0]),
+                                   ("CSR", 2, end, raised_csrs[1])])
+            expected_writes, expected_csrs = (4, 4), raised_csrs
         run_for("0.0004")
         require(not hook_failures, " / ".join(hook_failures))
         require(trace == expected_trace,
@@ -192,7 +200,7 @@ def run_tim6_pga(layout):
         if block == first:
             check_pending(before_b)
             complete(before_b, TRANSITION_PEAKS, MIXED_GAINS)
-        publishes = block in (first, locked_frame, down_frame)
+        publishes = block in frame_blocks
         if publishes:
             latest = block
         frame_is(latest, block)
@@ -205,9 +213,10 @@ def run_tim6_pga(layout):
     print("LVDT TIM6 PGA IRQ INSTRUCTIONS " + " ".join(irq_costs))
     print("LVDT TIM6 PGA PASS (TC #{}, A x4/B x2 at TIM6 #{}-{}, last pair completed after OPAMP2 write; "
           "HT #{}, next TC #{}, "
-          "hold at block #{}, down at block #{})".format(
+          "hold at block #{}, down at block #{}, hold at block #{}, up at block #{})".format(
               boundary, before_a + 1, before_b, mixed_block * BLOCK_LEN,
-              (mixed_block + 1) * BLOCK_LEN, locked_frame, down_frame))
+              (mixed_block + 1) * BLOCK_LEN, locked_hot_frame, down_frame,
+              locked_weak_frame, raise_again_frame))
 
 
 def mc_run_tim6_pga(layout):

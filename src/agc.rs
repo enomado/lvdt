@@ -352,10 +352,12 @@ mod tests {
     }
 
     #[test]
-    fn common_gain_increase_holds_one_hot_window_then_steps_down() {
+    fn common_gain_locks_one_window_after_each_step() {
         // Пики ADC после усиления совпадают со сценарием Renode TIM6 PGA.
         let weak = mixed_sample(demod_for_amplitude(200, 2047), demod_for_amplitude(360, 2047));
         let hot = mixed_sample(demod_for_amplitude(1800, 2047), demod_for_amplitude(1000, 2047));
+        assert_eq!(decide(weak.a, weak.stats_a), AgcAction::StepUp);
+        assert_eq!(decide(weak.b, weak.stats_b), AgcAction::StepUp);
         assert_eq!(decide(hot.a, hot.stats_a), AgcAction::StepDown);
         assert_eq!(decide(hot.b, hot.stats_b), AgcAction::Hold);
         assert_eq!(hot.stats_a.sat_count, 0);
@@ -374,6 +376,14 @@ mod tests {
         assert_eq!(tick(&mut agc, &hot, &mut pga), (true, true));
         assert_eq!((pga.gain_a(), pga.gain_b()), (PgaGain::X2, PgaGain::X2));
         assert_eq!(pga.writes, (2, 2));
+
+        assert_eq!(tick(&mut agc, &weak, &mut pga), (false, false));
+        assert_eq!((pga.gain_a(), pga.gain_b()), (PgaGain::X2, PgaGain::X2));
+        assert_eq!(pga.writes, (2, 2));
+
+        assert_eq!(tick(&mut agc, &weak, &mut pga), (true, true));
+        assert_eq!((pga.gain_a(), pga.gain_b()), (PgaGain::X4, PgaGain::X4));
+        assert_eq!(pga.writes, (3, 3));
     }
 
     #[test]

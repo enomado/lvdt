@@ -84,9 +84,11 @@ def main():
                               dependencies=("tim6_sampling",))
     dumps = [line.removeprefix(prefix + " FRAME ").rsplit(maxsplit=1)
              for line in lines if line.startswith(prefix + " FRAME ")]
-    if len(dumps) != 3:
-        raise SystemExit(f"Ожидалось три кадра {prefix}, получено {len(dumps)}")
     frames = decode_frame_dumps([dump for dump, _ in dumps])
+    expected_blocks = [66, 132, 196, 262, 326]
+    blocks = [frame[0] for frame in frames]
+    if blocks != expected_blocks:
+        raise SystemExit(f"{prefix}: ожидались кадры {expected_blocks}, получены {blocks}")
     samples = {frame[0]: project_period(data) for frame, (_, data) in zip(frames, dumps)}
     check_frames = f"frames = {frames!r}\nexpected_samples = {samples!r}\n" + GDB_FRAMES
     checked = subprocess.check_output([
@@ -105,7 +107,7 @@ def main():
     check_replay(host, capture, (), checked)
     if args.capture is not None:
         args.capture.write_bytes(capture)
-    print("LVDT TIM6 PGA REPLAY PASS (" + " -> ".join(str(frame[0]) for frame in frames) + ")")
+    print("LVDT TIM6 PGA REPLAY PASS (" + " -> ".join(map(str, blocks)) + ")")
 
 
 if __name__ == "__main__":
