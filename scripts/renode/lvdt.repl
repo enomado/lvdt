@@ -51,6 +51,7 @@ if request.IsInit:
     BAD_COMMON, BAD_CAL, BAD_ENABLE, BAD_START, BAD_DMA = (1, 2, 4, 8, 16)
     STARTUP_FAULTS = 0x3fc  # Тестовый регистр за пределами ADC12_COMMON.
     TIM6_TRGO, ADC1_EVENT, ADC2_EVENT = 0x3f0, 0x3f4, 0x3f8
+    PGA_INPUT_PEAKS = 0x3ec  # Две амплитуды при единичном усилении, A в младших 16 битах.
     ADC1_DR, ADC2_DR = 0x40, 0x140
     registers = {ADC1_CR: DEEPPWD, ADC2_CR: DEEPPWD}
     calibrated = set()
@@ -66,7 +67,15 @@ if request.IsInit:
                 and registers.get(0x0c, 0) & 0x1affb == (1 << 10) | (13 << 5)
                 and registers.get(0x10c, 0) & 0x1ac1b == 0)
 
-    def sample(data, event, channel):
+    def sample(bus, data, event, channel):
+        if PGA_INPUT_PEAKS in registers:
+            csr = bus.ReadDoubleWord(0x40010300 + 4 * channel)
+            gain = 2 << ((csr >> 14) & 0x1f)
+            peak = (registers[PGA_INPUT_PEAKS] >> (16 * channel)) & 0xffff
+            scaled = (data - 2048) * peak * gain
+            # Округление к ближайшему коду и ограничение шкалой ADC.
+            magnitude = (abs(scaled) + 1023) // 2047
+            return max(0, min(4095, 2048 + (magnitude if scaled >= 0 else -magnitude)))
         # Цифровая петля от DOR. Метка меняет каждый оборот кольца
         # и держит A и B в разных диапазонах 12-битного ADC.
         phase_tag = event % 1024
@@ -80,7 +89,7 @@ if request.IsInit:
         bus = self.GetMachine().SystemBus
         drive = bus.ReadDoubleWord(0x5000082c)  # DAC1_DOR1.
         for channel, dr, stamp in ((0, ADC1_DR, ADC1_EVENT), (1, ADC2_DR, ADC2_EVENT)):
-            registers[dr] = sample(drive, event, channel)
+            registers[dr] = sample(bus, drive, event, channel)
             registers[stamp] = event
         registers[CDR] = registers[ADC1_DR] | (registers[ADC2_DR] << 16)
         bus.WriteDoubleWord(0x40020104, 5)  # Запрос DMA ADC1 для общего CDR.

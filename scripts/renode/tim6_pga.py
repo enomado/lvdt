@@ -1,0 +1,147 @@
+# -*- coding: utf-8 -*-
+# Сценарий монитора Renode, загружается после dma_loss.py и tim6_sampling.py.
+
+PGA_INPUT_PEAKS = 0x500003ec
+OLD_PEAKS, TRANSITION_PEAKS, FRESH_PEAKS = (100, 180), (540, 900), (180, 100)
+OLD_GAINS, MIXED_GAINS, FRESH_GAINS = (2, 2), (4, 2), (4, 4)
+
+
+def run_tim6_pga(layout):
+    tag_addr, tag_size, sequence_addr, _, _, frame_addr, frame_size = layout
+    machine = monitor.Machine
+    bus = machine.SystemBus
+    read, write = bus.ReadDoubleWord, bus.WriteDoubleWord
+    ring = boot(bus)
+    empty = tuple(bus.ReadBytes(tag_addr, tag_size))
+    initial_csrs = tuple(read(address) for address in OPAMP_CSR)
+    require(pga_gains(initial_csrs) == OLD_GAINS
+            and all(csr & OPAMP_ROUTE_MASK == OPAMP_ADC_PGA for csr in initial_csrs)
+            and tuple(read(address) for address in OPAMP_CSR_WRITES) == (1, 1),
+            "неверная начальная настройка OPAMP1/2")
+    raised_csrs = tuple((csr & ~PGA_MASK) | (1 << PGA_SHIFT) for csr in initial_csrs)
+
+    first = QUARANTINE + WINDOW
+    mixed_block = first + 1
+    fresh_start = first + QUARANTINE + 1
+    next_frame = first + QUARANTINE + WINDOW
+    boundary = first * BLOCK_LEN
+    # Время модели — целые периоды TIM6 от TC блока 66. Записи CSR
+    # происходят между 32-м и 33-м, затем между 34-м и 35-м update.
+    before_a, before_b = boundary + 32, boundary + 34
+    trace, hook_failures = [], []
+    expected_ring = [0] * RING_WORDS
+
+    def set_peaks(peaks):
+        write(PGA_INPUT_PEAKS, peaks[0] | (peaks[1] << 16))
+
+    def step(event, peaks, gains):
+        write(TIM6_STEP, 1)
+        drive = REFERENCE[(event - 2) % BLOCK_LEN] if event > 1 else -2048
+        a, b = (max(0, min(4095, 2048 + int(round(drive * peak * gain / 2047.0))))
+                for peak, gain in zip(peaks, gains))
+        word = a | (b << 16)
+        slot = (event - 1) % RING_WORDS
+        remaining = RING_WORDS - event % RING_WORDS
+        flag = {BLOCK_LEN: HT, RING_WORDS: TC}.get(remaining, 0)
+        require(read(ADC1_EVENT) == read(ADC2_EVENT) == read(TIM6_STEP) == event,
+                "TIM6 #{}: неверные номера событий ADC1/2".format(event))
+        actual = read(ring + 4 * slot)
+        require(read(ADC_CDR) == actual == word,
+                "TIM6 #{}, кольцо[{}], PGA {}: 0x{:08x}, ожидалось 0x{:08x}".format(
+                    event, slot, gains, actual, word))
+        require(read(DMA1_CNDTR2) == remaining and read(DMA1_ISR) & ADC_FLAGS == flag,
+                "TIM6 #{}: неверный CNDTR2 или граница HT/TC".format(event))
+        expected_ring[slot] = word
+
+    def on_entry(_cpu, _address):
+        trace.append(("IRQ12", read(TIM6_STEP), read(DMA1_ISR) & ADC_FLAGS))
+
+    def before_csr(_cpu, address, _width, value):
+        try:
+            channel = OPAMP_CSR.index(address)
+            start, end, gains = ((boundary, before_a, OLD_GAINS),
+                                 (before_a, before_b, MIXED_GAINS))[channel]
+            require(read(TIM6_STEP) == start and read(DMA1_ISR) & ADC_FLAGS == 0,
+                    "OPAMP{} записан вне IRQ смены PGA после W1C".format(channel + 1))
+            require(value == raised_csrs[channel]
+                    and pga_gains(tuple(read(csr) for csr in OPAMP_CSR)) == gains,
+                    "неверный порядок или содержимое записей OPAMP1/2")
+            for event in range(start + 1, end + 1):
+                step(event, TRANSITION_PEAKS, gains)
+            trace.append(("CSR", channel + 1, end))
+        except AssertionError as error:
+            hook_failures.append(str(error))
+
+    def frame_is(sequence, block):
+        present = tuple(bus.ReadBytes(tag_addr, tag_size)) != empty
+        require(present == bool(sequence) and (not present or read(sequence_addr) == sequence),
+                "после блока #{}: ожидался latest {}".format(block, sequence or "None"))
+
+    def hex_dump(address, size):
+        return BitConverter.ToString(bus.ReadBytes(address, size)).replace("-", "")
+
+    cpu = machine["sysbus.cpu"]
+    cpu.AddHook(read(cpu.VectorTableOffset + 4 * IRQ) & ~1, on_entry)
+    for csr in OPAMP_CSR:
+        bus.AddWatchpointHook(csr, SysbusAccessWidth.DoubleWord, Access.Write, before_csr)
+
+    set_peaks(OLD_PEAKS)
+    latest = 0
+    for block in range(1, next_frame + 1):
+        if block == fresh_start:
+            set_peaks(FRESH_PEAKS)
+        if block <= first:
+            peaks, gains = OLD_PEAKS, OLD_GAINS
+        elif block < fresh_start:
+            peaks, gains = TRANSITION_PEAKS, FRESH_GAINS
+        else:
+            peaks, gains = FRESH_PEAKS, FRESH_GAINS
+        start = before_b if block == mixed_block else (block - 1) * BLOCK_LEN
+        end = block * BLOCK_LEN
+        for event in range(start + 1, end + 1):
+            step(event, peaks, gains)
+
+        if block == mixed_block:
+            data = bus.ReadBytes(ring, 4 * RING_WORDS)
+            require(all(BitConverter.ToUInt32(data, 4 * index) == word
+                        for index, word in enumerate(expected_ring)),
+                    "блок #{}: повреждён порядок слов в кольце".format(block))
+        if block == first:
+            set_peaks(TRANSITION_PEAKS)
+        flag = HT if block % 2 else TC
+        expected_trace = [("IRQ12", end, flag)]
+        if block == first:
+            expected_trace.extend([("CSR", 1, before_a), ("CSR", 2, before_b)])
+        run_for("0.0004")
+        require(not hook_failures, " / ".join(hook_failures))
+        require(trace == expected_trace,
+                "блок #{}: события {}, ожидались {}".format(block, trace, expected_trace))
+        require(read(DMA1_IFCR) == flag and not read(DMA1_ISR) & ADC_FLAGS
+                and not read(DMA_IRQ_LINE) and not read(NVIC_ISPR0) & IRQ12_BIT,
+                "блок #{}: неверное подтверждение IRQ12".format(block))
+        del trace[:]
+        expected_writes = (1, 1) if block < first else (2, 2)
+        expected_csrs = initial_csrs if block < first else raised_csrs
+        require(tuple(read(address) for address in OPAMP_CSR_WRITES) == expected_writes
+                and tuple(read(address) for address in OPAMP_CSR) == expected_csrs,
+                "блок #{}: неожиданные записи CSR".format(block))
+        publishes = block in (first, next_frame)
+        if publishes:
+            latest = block
+        frame_is(latest, block)
+        if publishes:
+            ratio = float(peaks[1] - peaks[0]) / sum(peaks)
+            half = ring if flag == HT else ring + 4 * BLOCK_LEN
+            print("LVDT TIM6 PGA FRAME {} {} {} {} {:.9f} {} {}".format(
+                block, block, gains[0], gains[1], ratio,
+                hex_dump(frame_addr, frame_size), hex_dump(half, 4 * BLOCK_LEN)))
+
+    print("LVDT TIM6 PGA PASS (TC #{}, A x4/B x2 at TIM6 #{}-{}, HT #{}, next TC #{})".format(
+        boundary, before_a + 1, before_b, mixed_block * BLOCK_LEN, (mixed_block + 1) * BLOCK_LEN))
+
+
+def mc_run_tim6_pga(layout):
+    try:
+        run_tim6_pga(map(int, layout.split()))
+    except AssertionError as error:
+        print("LVDT TIM6 PGA FAIL: {}".format(error))

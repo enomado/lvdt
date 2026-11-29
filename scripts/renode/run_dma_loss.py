@@ -55,12 +55,18 @@ for block, sequence, a, b, expected_ratio, dump in frames:
         raise gdb.GdbError(f"Кадр {sequence}: неожиданный размер снимка {len(data)}")
     frame = gdb.Value(data.ljust(ty.sizeof, bytes(1)), ty)
     window = frame["window"]
-    actual_sequence = int(window["sample"]["sequence"])
+    sample = window["sample"]
+    actual_sequence = int(sample["sequence"])
     gains = tuple(2 << int(window[name]) for name in ("gain_a", "gain_b"))
     if (actual_sequence, gains) != (sequence, (a, b)):
         raise gdb.GdbError(f"Кадр {actual_sequence}, пара {gains}, ожидался кадр {sequence} с парой {(a, b)}")
     if str(frame["mode"]) != "lvdt::firmware::ReadoutMode::Separate":
         raise gdb.GdbError(f"Кадр {sequence}: ожидался режим Separate")
+    for group, fields in expected_samples.get(block, {}).items():
+        for name, expected in fields.items():
+            actual = int(sample[group][name])
+            if actual != expected:
+                raise gdb.GdbError(f"Кадр {sequence}: {group}.{name}={actual}, ожидалось {expected}")
     measurement = payload(frame["reading"], "Ok")
     ratio = float(payload(measurement["electrical"], "Separate")["difference_over_sum"]["__0"])
     if not abs(ratio - expected_ratio) < 0.001:
@@ -197,7 +203,7 @@ def main():
         raise SystemExit("Сценарий ADC/DMA в Renode не прошёл")
     replay_frames = decode_frame_dumps(replay_dumps)
     frames = decode_frame_dumps(lap_dumps + dumps) + replay_frames
-    check_frames = f"frames = {frames!r}\n" + GDB_FRAMES
+    check_frames = f"frames = {frames!r}\nexpected_samples = {{}}\n" + GDB_FRAMES
     checked = subprocess.check_output([
         *debugger, "-ex", "set language rust",
         "-ex", f"python exec({check_frames!r})",
