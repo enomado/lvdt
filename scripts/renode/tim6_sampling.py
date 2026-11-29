@@ -2,15 +2,18 @@
 # Сценарий монитора Renode, загружается после dma_loss.py.
 from Antmicro.Renode.Peripherals.Bus import Access, SysbusAccessWidth
 
-TIM6_STEP = 0x400013fc
+TIM6_CR1, TIM6_STEP = 0x40001000, 0x400013fc
+TIM6_CEN = 1
 DAC_DHR1, DAC_DOR1 = 0x50000808, 0x5000082c
 DMA1_CNDTR1 = 0x4002000c
+DMA1_CPAR1, DMA1_CMAR1 = 0x40020010, 0x40020014
 ADC1_DR, ADC2_DR, ADC_CDR = 0x50000040, 0x50000140, 0x5000030c
 ADC1_EVENT, ADC2_EVENT = 0x500003f4, 0x500003f8
 ADC_FLAGS = 0xf0
 NVIC_ISPR0, IRQ12_BIT = 0xe000e200, 1 << 12
 
 WARMUP = 3
+DAC_WRAP_UPDATES = BLOCK_LEN + 2
 RING_WORDS = 2 * BLOCK_LEN
 LUT = tuple(2048 + value for value in REFERENCE)
 
@@ -28,7 +31,7 @@ def run_tim6_sampling():
 
     def step(event, stage):
         write(TIM6_STEP, 1)
-        drive = LUT[(event - 2) % BLOCK_LEN] if event > 1 else 0
+        drive = LUT[(event - 2) % BLOCK_LEN]
         check(TIM6_STEP, event, stage)
         check(DAC_DOR1, drive, stage)
         check(DAC_DHR1, LUT[(event - 1) % BLOCK_LEN], stage)
@@ -45,37 +48,68 @@ def run_tim6_sampling():
                 raise AssertionError("{}: кольцо[{}] = 0x{:08x}, ожидалось 0x{:08x}".format(
                     stage, index, actual, word))
 
-    pre_start = []
-    failures = []
+    def boot_with_dac_warmup(startup):
+        dac_sources, pre_start, failures = [], [], []
 
-    def before_adstart(_cpu, _address, _width, value):
-        if not value & ADSTART:
-            return
+        def before_cen(_cpu, _address, _width, value):
+            if not value & TIM6_CEN:
+                return
+            stage = startup + ", до TIM6.CEN"
+            try:
+                check(TIM6_STEP, 0, stage)
+                check(DAC_DHR1, LUT[-1], stage)
+                check(DAC_DOR1, 0, stage)
+                check(DMA1_CPAR1, DAC_DHR1, stage)
+                check(DMA1_CNDTR1, BLOCK_LEN, stage)
+                source = read(DMA1_CMAR1)
+                require(0x08000000 <= source <= 0x08080000 - 2 * BLOCK_LEN,
+                        stage + ": CMAR1 вне Flash")
+                dac_sources.append(source)
+            except AssertionError as error:
+                failures.append(str(error))
+
+        def before_adstart(_cpu, _address, _width, value):
+            if not value & ADSTART:
+                return
+            try:
+                require(read(DMA1_CCR2) & EN and not read(ADC1_CR) & ADSTART,
+                        startup + ": ожидался взведённый DMA2 до ADSTART")
+                ring = read(DMA1_CMAR2)
+                for event in range(1, WARMUP + 1):
+                    stage = "{}, до ADSTART, TIM6 #{}".format(startup, event)
+                    step(event, stage)
+                    for port in (ADC1_EVENT, ADC2_EVENT, ADC1_DR, ADC2_DR, ADC_CDR):
+                        check(port, 0, stage)
+                    check(DMA1_CNDTR2, RING_WORDS, stage)
+                    require(read(DMA1_ISR) & ADC_FLAGS == 0, stage + ": выставлен флаг ADC DMA")
+                    check_ring(ring, stage)
+                pre_start.append(ring)
+            except AssertionError as error:
+                failures.append(str(error))
+
+        # Обе точки наблюдения срабатывают до применения записи.
+        bus.AddWatchpointHook(TIM6_CR1, SysbusAccessWidth.DoubleWord, Access.Write, before_cen)
+        bus.AddWatchpointHook(ADC1_CR, SysbusAccessWidth.DoubleWord, Access.Write, before_adstart)
         try:
-            require(read(DMA1_CCR2) & EN and not read(ADC1_CR) & ADSTART,
-                    "ожидался взведённый DMA2 до ADSTART")
-            ring = read(DMA1_CMAR2)
-            for event in range(1, WARMUP + 1):
-                stage = "до ADSTART, TIM6 #{}".format(event)
-                step(event, stage)
-                for port in (ADC1_EVENT, ADC2_EVENT, ADC1_DR, ADC2_DR, ADC_CDR):
-                    check(port, 0, stage)
-                check(DMA1_CNDTR2, RING_WORDS, stage)
-                require(read(DMA1_ISR) & ADC_FLAGS == 0, stage + ": выставлен флаг ADC DMA")
-                check_ring(ring, stage)
-            pre_start.append(ring)
-        except AssertionError as error:
-            failures.append(str(error))
+            ring = boot(bus)
+        finally:
+            bus.RemoveAllWatchpointHooks(ADC1_CR)
+            bus.RemoveAllWatchpointHooks(TIM6_CR1)
+        require(not failures, "; ".join(failures))
+        require(len(dac_sources) == 1, startup + ": ожидалось одно включение TIM6")
+        require(pre_start == [ring], startup + ": не пройдено окно между CCR2.EN и ADSTART")
+        return ring, dac_sources[0]
 
-    # Точка наблюдения Renode срабатывает до применения записи ADC1_CR.
-    # В этот момент прошивка уже взвела DMA, а ADC ещё не принимает TRGO.
-    bus.AddWatchpointHook(ADC1_CR, SysbusAccessWidth.DoubleWord, Access.Write, before_adstart)
-    try:
-        ring = boot(bus)
-    finally:
-        bus.RemoveAllWatchpointHooks(ADC1_CR)
-    require(not failures, "; ".join(failures))
-    require(pre_start == [ring], "не пройдено окно между CCR2.EN и ADSTART")
+    _, dac_source = boot_with_dac_warmup("холодный старт")
+    for event in range(WARMUP + 1, DAC_WRAP_UPDATES + 1):
+        step(event, "холодный старт, TIM6 #{}".format(event))
+    check(DMA1_CMAR1, dac_source, "после оборота DMA1_CH1")
+
+    monitor.Parse("machine Reset")
+    for address in (TIM6_CR1, TIM6_STEP, DAC_DHR1, DAC_DOR1, DMA1_CNDTR1, DMA1_CMAR1):
+        check(address, 0, "сразу после machine Reset")
+    ring, reset_dac_source = boot_with_dac_warmup("после machine Reset")
+    require(reset_dac_source == dac_source, "после machine Reset изменился адрес LUT")
 
     ccr = read(DMA1_CCR2)
     trace = []
@@ -170,9 +204,11 @@ def run_tim6_sampling():
     write(DMA1_CCR2, ccr & ~EN)
     run_and_check("после W1C для TE", [])
 
-    print("LVDT TIM6 SAMPLING PASS ({} DAC-only updates; {} CDR words, HT/TC at 128/256/384/512; "
+    check(DMA1_CMAR1, dac_source, "после проверки кольца ADC")
+    print("LVDT TIM6 SAMPLING PASS ({} DAC updates checked on cold boot and at least {} after reset; "
+          "{} DAC-only updates on each boot; {} CDR words, HT/TC at 128/256/384/512; "
           "late TC re-entered IRQ12; HT/TC/TE masked and acknowledged; line idle after W1C)".format(
-              WARMUP, 2 * RING_WORDS))
+              DAC_WRAP_UPDATES, WARMUP + 2 * RING_WORDS, WARMUP, 2 * RING_WORDS))
 
 
 def mc_run_tim6_sampling():

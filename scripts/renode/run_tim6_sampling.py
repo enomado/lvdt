@@ -13,7 +13,9 @@ def run_renode(renode, here, elf, scenario, arguments, prefix, dependencies=()):
     command = (
         f'logLevel 2; mach create "lvdt_{scenario}"; '
         f'machine LoadPlatformDescription "{here / "dma_loss.repl"}"; '
-        f'sysbus LoadELF "{elf}"; sysbus.cpu VectorTableOffset 0x08000000; '
+        f'sysbus LoadELF "{elf}"; '
+        # Платформа без зеркала Flash по адресу 0. Восстанавливаем VTOR при сбросе.
+        'macro reset "sysbus.cpu VectorTableOffset 0x08000000"; '
     )
     for script in ("dma_loss", *dependencies, scenario):
         command += f'include "{here / (script + ".py")}"; '

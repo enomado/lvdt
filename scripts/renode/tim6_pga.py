@@ -37,7 +37,7 @@ def run_tim6_pga(layout):
 
     def step(event, peaks, gains):
         write(TIM6_STEP, 1)
-        drive = REFERENCE[(event - 2) % BLOCK_LEN] if event > 1 else -2048
+        drive = REFERENCE[(event - 2) % BLOCK_LEN]
         a, b = (max(0, min(4095, 2048 + int(round(drive * peak * gain / 2047.0))))
                 for peak, gain in zip(peaks, gains))
         word = a | (b << 16)

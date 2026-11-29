@@ -75,6 +75,10 @@ mod arm {
             w.ten1().set_bit();
             w.en1().set_bit()
         });
+        // The first TRGO outputs DHR before DMA loads LUT[0] (RM0440 §22.4.8).
+        // Prime DHR with the preceding sample to start on the cyclic waveform.
+        dac.dhr12r(0)
+            .write(|w| unsafe { w.daccdhr().bits(DAC_SINE_LUT[LUT_LEN - 1]) });
     }
 
     fn configure_tim6_trgo(tim6: &TIM6) {
